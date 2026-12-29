@@ -1,4 +1,5 @@
 use serde_yaml::{Mapping, Value};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
@@ -10,7 +11,9 @@ use std::process::{Command, Output};
 use crate::constants::{
     get_sensitive_ports, get_system_tunnel_config_path, get_tunnel_config_path,
 };
-use crate::registry::PortRegistry;
+use crate::registry::{
+    CanonicalAppsFile, FixedServicesFile, MachineAllocationFile, MergedPortItem, PortRegistry,
+};
 
 #[derive(Debug, Clone)]
 pub struct ExposeResult {
@@ -284,6 +287,242 @@ fn is_catch_all_404_rule(rule: &Value) -> bool {
     rule_service(rule) == Some("http_status:404")
 }
 
+fn active_tunnel(tunnel: &Option<String>) -> Option<&str> {
+    tunnel
+        .as_deref()
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataTarget {
+    Canonical,
+    Fixed,
+}
+
+fn resolve_metadata_target(
+    app_name: &str,
+    entry: &MergedPortItem,
+    canonical: &CanonicalAppsFile,
+    fixed: &FixedServicesFile,
+    machines: &HashMap<String, MachineAllocationFile>,
+    reject_shadowed_machine_tunnel: bool,
+) -> Result<MetadataTarget, String> {
+    let target = if canonical.apps.contains_key(app_name) {
+        MetadataTarget::Canonical
+    } else if fixed.services.contains_key(app_name) {
+        MetadataTarget::Fixed
+    } else {
+        return Err(format!(
+            "Application '{}' has unsupported registry scope '{}' for tunnel management (no changes were applied)",
+            app_name, entry.scope
+        ));
+    };
+
+    if reject_shadowed_machine_tunnel {
+        let has_machine_tunnel = machines.values().any(|m| {
+            m.allocated
+                .get(app_name)
+                .and_then(|item| active_tunnel(&item.tunnel))
+                .is_some()
+        });
+        if has_machine_tunnel {
+            return Err(format!(
+                "Application '{}' has tunnel metadata in an unsupported machine-scoped registry file (no changes were applied)",
+                app_name
+            ));
+        }
+    }
+
+    Ok(target)
+}
+
+fn find_app_active_tunnel<'a>(
+    app_name: &str,
+    entry: &'a MergedPortItem,
+    fixed: &'a FixedServicesFile,
+    canonical: &'a CanonicalAppsFile,
+    machines: &'a HashMap<String, MachineAllocationFile>,
+) -> Option<&'a str> {
+    if let Some(domain) = active_tunnel(&entry.tunnel) {
+        return Some(domain);
+    }
+    if let Some(domain) = canonical
+        .apps
+        .get(app_name)
+        .and_then(|app| active_tunnel(&app.tunnel))
+    {
+        return Some(domain);
+    }
+    if let Some(domain) = fixed
+        .services
+        .get(app_name)
+        .and_then(|svc| active_tunnel(&svc.tunnel))
+    {
+        return Some(domain);
+    }
+
+    let mut machine_ids: Vec<&String> = machines.keys().collect();
+    machine_ids.sort();
+    for m_id in machine_ids {
+        if let Some(domain) = machines
+            .get(m_id)
+            .and_then(|m| m.allocated.get(app_name))
+            .and_then(|item| active_tunnel(&item.tunnel))
+        {
+            return Some(domain);
+        }
+    }
+
+    None
+}
+
+fn find_other_domain_owner<'a>(
+    app_name: &str,
+    domain: &str,
+    all_entries: &'a [MergedPortItem],
+    fixed: &'a FixedServicesFile,
+    canonical: &'a CanonicalAppsFile,
+    machines: &'a HashMap<String, MachineAllocationFile>,
+) -> Option<(&'a str, u16)> {
+    if let Some(other) = all_entries.iter().find(|item| {
+        item.name != app_name
+            && active_tunnel(&item.tunnel).is_some_and(|d| d.eq_ignore_ascii_case(domain))
+    }) {
+        return Some((other.name.as_str(), other.port));
+    }
+
+    let mut canonical_names: Vec<&String> = canonical.apps.keys().collect();
+    canonical_names.sort();
+    for name in canonical_names {
+        if name != app_name {
+            if let Some(app) = canonical.apps.get(name) {
+                if active_tunnel(&app.tunnel).is_some_and(|d| d.eq_ignore_ascii_case(domain)) {
+                    return Some((name.as_str(), app.port));
+                }
+            }
+        }
+    }
+
+    let mut fixed_names: Vec<&String> = fixed.services.keys().collect();
+    fixed_names.sort();
+    for name in fixed_names {
+        if name != app_name {
+            if let Some(svc) = fixed.services.get(name) {
+                if active_tunnel(&svc.tunnel).is_some_and(|d| d.eq_ignore_ascii_case(domain)) {
+                    return Some((name.as_str(), svc.port));
+                }
+            }
+        }
+    }
+
+    let mut machine_ids: Vec<&String> = machines.keys().collect();
+    machine_ids.sort();
+    for m_id in machine_ids {
+        if let Some(m) = machines.get(m_id) {
+            let mut alloc_names: Vec<&String> = m.allocated.keys().collect();
+            alloc_names.sort();
+            for name in alloc_names {
+                if name != app_name {
+                    if let Some(item) = m.allocated.get(name) {
+                        if active_tunnel(&item.tunnel)
+                            .is_some_and(|d| d.eq_ignore_ascii_case(domain))
+                        {
+                            return Some((name.as_str(), item.port));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn atomic_replace_yaml_preserving_mode(path: &Path, content: &str) -> Result<(), String> {
+    let existing_meta = fs::metadata(path).map_err(|e| {
+        format!(
+            "Failed to inspect existing tunnel config '{}': {}",
+            path.display(),
+            e
+        )
+    })?;
+    if !existing_meta.is_file() {
+        return Err(format!(
+            "Tunnel config path '{}' is not a regular file",
+            path.display()
+        ));
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.yml");
+    let prefix = format!(".{}.tmp-", file_name);
+
+    let mut temp_file = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)
+        .map_err(|e| {
+            format!(
+                "Failed to create temporary tunnel config in '{}': {}",
+                parent.display(),
+                e
+            )
+        })?;
+
+    temp_file
+        .write_all(content.as_bytes())
+        .map_err(|e| format!("Failed to write temporary tunnel config: {}", e))?;
+    temp_file
+        .flush()
+        .map_err(|e| format!("Failed to flush temporary tunnel config: {}", e))?;
+    temp_file
+        .as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync temporary tunnel config: {}", e))?;
+
+    #[cfg(unix)]
+    {
+        let mode = existing_meta.permissions().mode() & 0o7777;
+        temp_file
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                format!(
+                    "Failed to preserve permissions ({:o}) on temporary tunnel config: {}",
+                    mode, e
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        temp_file
+            .as_file()
+            .set_permissions(existing_meta.permissions())
+            .map_err(|e| {
+                format!(
+                    "Failed to preserve permissions on temporary tunnel config: {}",
+                    e
+                )
+            })?;
+    }
+
+    temp_file.persist(path).map_err(|e| {
+        format!(
+            "Failed to atomically replace tunnel config '{}': {}",
+            path.display(),
+            e.error
+        )
+    })?;
+
+    Ok(())
+}
+
 pub struct TunnelManager<'a> {
     registry: &'a PortRegistry,
 }
@@ -291,6 +530,91 @@ pub struct TunnelManager<'a> {
 impl<'a> TunnelManager<'a> {
     pub fn new(registry: &'a PortRegistry) -> Self {
         Self { registry }
+    }
+
+    fn persist_tunnel_metadata_unlocked(
+        &self,
+        target: MetadataTarget,
+        app_name: &str,
+        new_tunnel: Option<String>,
+        fixed: &mut FixedServicesFile,
+        canonical: &mut CanonicalAppsFile,
+        machines: &HashMap<String, MachineAllocationFile>,
+    ) -> Result<Option<String>, (String, bool)> {
+        let previous = match target {
+            MetadataTarget::Canonical => {
+                let app = canonical.apps.get_mut(app_name).ok_or_else(|| {
+                    (
+                        format!(
+                            "Application '{}' was not found in canonical-apps.json",
+                            app_name
+                        ),
+                        false,
+                    )
+                })?;
+                let prev = app.tunnel.clone();
+                app.tunnel = new_tunnel;
+                prev
+            }
+            MetadataTarget::Fixed => {
+                let svc = fixed.services.get_mut(app_name).ok_or_else(|| {
+                    (
+                        format!(
+                            "Application '{}' was not found in fixed-services.json",
+                            app_name
+                        ),
+                        false,
+                    )
+                })?;
+                let prev = svc.tunnel.clone();
+                svc.tunnel = new_tunnel;
+                prev
+            }
+        };
+
+        let write_primary_res = match target {
+            MetadataTarget::Canonical => self.registry.write_canonical_apps_unlocked(canonical),
+            MetadataTarget::Fixed => self.registry.write_fixed_services_unlocked(fixed),
+        };
+        if let Err(e) = write_primary_res {
+            match target {
+                MetadataTarget::Canonical => {
+                    if let Some(app) = canonical.apps.get_mut(app_name) {
+                        app.tunnel = previous;
+                    }
+                }
+                MetadataTarget::Fixed => {
+                    if let Some(svc) = fixed.services.get_mut(app_name) {
+                        svc.tunnel = previous;
+                    }
+                }
+            }
+            return Err((e, false));
+        }
+
+        let merged = PortRegistry::merge_state(fixed, canonical, machines);
+        if let Err(e) = self.registry.write_ports_json_from_merged_unlocked(&merged) {
+            let rollback_res = match target {
+                MetadataTarget::Canonical => {
+                    if let Some(app) = canonical.apps.get_mut(app_name) {
+                        app.tunnel = previous.clone();
+                    }
+                    self.registry.write_canonical_apps_unlocked(canonical)
+                }
+                MetadataTarget::Fixed => {
+                    if let Some(svc) = fixed.services.get_mut(app_name) {
+                        svc.tunnel = previous.clone();
+                    }
+                    self.registry.write_fixed_services_unlocked(fixed)
+                }
+            };
+            return match rollback_res {
+                Ok(()) => Err((e, false)),
+                Err(rb_err) => Err((format!("{} (rollback failed: {})", e, rb_err), true)),
+            };
+        }
+
+        Ok(previous)
     }
 
     pub fn expose(
@@ -328,201 +652,285 @@ impl<'a> TunnelManager<'a> {
             ));
         }
 
-        // 2. Fetch port entry from registry
-        let entry = self.registry.find_by_name(app_name).ok_or_else(|| {
-            format!(
-                "Application '{}' is not registered. Run 'portctl assign' first.",
-                app_name
-            )
-        })?;
+        self.registry.with_write_lock(|| {
+            // 2. Fresh strict read of all registry state under exclusive lock
+            let mut fixed = self.registry.try_load_fixed_services()?;
+            let mut canonical = self.registry.try_load_canonical_apps()?;
+            let machines = self.registry.try_load_all_machines()?;
+            let all_entries = PortRegistry::merge_state(&fixed, &canonical, &machines);
 
-        let port = entry.port;
+            let entry = all_entries
+                .iter()
+                .find(|item| item.name == app_name)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Application '{}' is not registered. Run 'portctl assign' first.",
+                        app_name
+                    )
+                })?;
 
-        // 3. Security guardrail: blacklist check
-        let sensitive = get_sensitive_ports();
-        if sensitive.contains(&port) && !force {
-            return Err(format!(
-                "[SECURITY GUARDRAIL] Port {} is in the sensitive/database/debug blacklist and cannot be exposed to the Internet! Use --force if you intentionally wish to proceed.",
-                port
-            ));
-        }
+            // 3. Fail closed on unsupported registry scopes before any side effects
+            let target =
+                resolve_metadata_target(app_name, &entry, &canonical, &fixed, &machines, false)?;
 
-        if !tunnel_config_path.exists() {
-            return Err(format!(
-                "Cloudflare Tunnel config file not found at: {:?}",
-                tunnel_config_path
-            ));
-        }
+            let port = entry.port;
 
-        // 4. Parse YAML
-        let raw_yaml = fs::read_to_string(tunnel_config_path)
-            .map_err(|e| format!("Failed to read tunnel config: {}", e))?;
+            // 4. Security guardrail: blacklist check
+            let sensitive = get_sensitive_ports();
+            if sensitive.contains(&port) && !force {
+                return Err(format!(
+                    "[SECURITY GUARDRAIL] Port {} is in the sensitive/database/debug blacklist and cannot be exposed to the Internet! Use --force if you intentionally wish to proceed.",
+                    port
+                ));
+            }
 
-        let mut doc: Value =
-            serde_yaml::from_str(&raw_yaml).map_err(|e| format!("Failed to parse YAML: {}", e))?;
-
-        let root_map = doc
-            .as_mapping_mut()
-            .ok_or_else(|| "Tunnel config root must be a YAML mapping".to_string())?;
-
-        let tunnel_id = root_map
-            .get(Value::String("tunnel".to_string()))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("default")
-            .to_string();
-
-        let ingress_key = Value::String("ingress".to_string());
-        if !root_map.contains_key(&ingress_key) {
-            root_map.insert(ingress_key.clone(), Value::Sequence(Vec::new()));
-        }
-
-        let ingress_seq = root_map
-            .get_mut(&ingress_key)
-            .and_then(|v| v.as_sequence_mut())
-            .ok_or_else(|| "'ingress' in tunnel config must be a YAML sequence".to_string())?;
-
-        // Format target service URL
-        let service_url = format!("http://localhost:{}", port);
-
-        // Check if rule already exists
-        let mut found = false;
-        for rule in ingress_seq.iter_mut() {
-            if let Some(map) = rule.as_mapping_mut() {
-                if let Some(h) = map
-                    .get(Value::String("hostname".to_string()))
-                    .and_then(|v| v.as_str())
-                {
-                    if h == domain {
-                        map.insert(
-                            Value::String("service".to_string()),
-                            Value::String(service_url.clone()),
-                        );
-                        found = true;
-                        break;
-                    }
+            // 5. Reject changing domain without unexposing first
+            if let Some(existing_domain) =
+                find_app_active_tunnel(app_name, &entry, &fixed, &canonical, &machines)
+            {
+                if !existing_domain.eq_ignore_ascii_case(domain) {
+                    return Err(format!(
+                        "Application '{}' is already exposed on domain '{}'. Run 'portctl unexpose {}' before changing domains (no changes were applied)",
+                        app_name, existing_domain, app_name
+                    ));
                 }
             }
-        }
 
-        if !found {
-            let mut new_rule = Mapping::new();
-            new_rule.insert(
-                Value::String("hostname".to_string()),
-                Value::String(domain.to_string()),
-            );
-            new_rule.insert(
-                Value::String("service".to_string()),
-                Value::String(service_url),
-            );
-
-            // Insert before exact catch-all http_status:404 rule if present
-            if let Some(last_pos) = ingress_seq.iter().rposition(is_catch_all_404_rule) {
-                ingress_seq.insert(last_pos, Value::Mapping(new_rule));
-            } else {
-                ingress_seq.push(Value::Mapping(new_rule));
+            // 6. Reject stealing a domain registered to another application
+            if let Some((owner_name, owner_port)) = find_other_domain_owner(
+                app_name,
+                domain,
+                &all_entries,
+                &fixed,
+                &canonical,
+                &machines,
+            ) {
+                return Err(format!(
+                    "Domain '{}' is already registered to application '{}' (port {}), cannot expose '{}' (port {}) (no changes were applied)",
+                    domain, owner_name, owner_port, app_name, port
+                ));
             }
-        }
 
-        // Ensure exact catch-all http_status:404 rule exists
-        let has_404 = ingress_seq.iter().any(is_catch_all_404_rule);
-
-        if !has_404 {
-            let mut catch_all = Mapping::new();
-            catch_all.insert(
-                Value::String("service".to_string()),
-                Value::String("http_status:404".to_string()),
-            );
-            ingress_seq.push(Value::Mapping(catch_all));
-        }
-
-        let updated_yaml = serde_yaml::to_string(&doc)
-            .map_err(|e| format!("Failed to serialize updated tunnel YAML: {}", e))?;
-
-        // 5. Pre-flight Sandboxed Ingress Validation (fail closed)
-        validate_ingress_yaml(runner, &updated_yaml, ".cloudflared-validate-")?;
-
-        let mut completed_changes: Vec<String> = Vec::new();
-
-        // 6. Write to local tunnel config
-        fs::write(tunnel_config_path, &updated_yaml).map_err(|e| {
-            format_partial_failure(
-                &format!(
-                    "Failed to write updated tunnel config ({}): {}",
-                    tunnel_config_path.display(),
-                    e
-                ),
-                &completed_changes,
-            )
-        })?;
-        completed_changes.push(format!(
-            "updated local tunnel config ({})",
-            tunnel_config_path.display()
-        ));
-
-        // Copy to system config if appropriate (fail closed)
-        copy_to_system_config(
-            runner,
-            tunnel_config_path,
-            system_config_path,
-            &mut completed_changes,
-        )?;
-
-        // 7. Route DNS (fail closed)
-        let dns_args = os_args(["tunnel", "route", "dns", &tunnel_id, domain]);
-        let dns_output = runner.run("cloudflared", &dns_args).map_err(|e| {
-            format_partial_failure(
-                &format!(
-                    "Failed to execute 'cloudflared' for DNS routing of '{}': {}",
-                    domain, e
-                ),
-                &completed_changes,
-            )
-        })?;
-        if !dns_output.status.success() {
-            return Err(format_partial_failure(
-                &format_command_failure(
-                    &format!("Cloudflare DNS routing for '{}'", domain),
-                    &dns_output,
-                ),
-                &completed_changes,
-            ));
-        }
-        completed_changes.push(format!(
-            "routed DNS for '{}' on tunnel '{}'",
-            domain, tunnel_id
-        ));
-
-        // 8. Kickstart / restart daemon (fail closed)
-        restart_cloudflared_daemon(runner, &mut completed_changes)?;
-
-        // 9. Update registry canonical app tunnel metadata (fail closed, locked update)
-        let reg_res = self.registry.update_canonical_apps(|canonical| {
-            if let Some(app) = canonical.apps.get_mut(app_name) {
-                app.tunnel = Some(domain.to_string());
-                Ok(())
-            } else if entry.scope == "canonical-global" {
-                Err(format!(
-                    "Application '{}' was not found in canonical-apps.json",
-                    app_name
-                ))
-            } else {
-                Ok(())
+            if !tunnel_config_path.exists() {
+                return Err(format!(
+                    "Cloudflare Tunnel config file not found at: {:?}",
+                    tunnel_config_path
+                ));
             }
-        });
-        if let Err(e) = reg_res {
-            return Err(format_partial_failure(
-                &format!(
-                    "Failed to update registry tunnel metadata for '{}': {}",
-                    app_name, e
-                ),
-                &completed_changes,
-            ));
-        }
 
-        Ok(ExposeResult {
-            url: format!("https://{}", domain),
-            port,
+            // 7. Parse YAML
+            let raw_yaml = fs::read_to_string(tunnel_config_path)
+                .map_err(|e| format!("Failed to read tunnel config: {}", e))?;
+
+            let mut doc: Value = serde_yaml::from_str(&raw_yaml)
+                .map_err(|e| format!("Failed to parse YAML: {}", e))?;
+
+            let root_map = doc
+                .as_mapping_mut()
+                .ok_or_else(|| "Tunnel config root must be a YAML mapping".to_string())?;
+
+            let tunnel_id = root_map
+                .get(Value::String("tunnel".to_string()))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("default")
+                .to_string();
+
+            let ingress_key = Value::String("ingress".to_string());
+            if !root_map.contains_key(&ingress_key) {
+                root_map.insert(ingress_key.clone(), Value::Sequence(Vec::new()));
+            }
+
+            let ingress_seq = root_map
+                .get_mut(&ingress_key)
+                .and_then(|v| v.as_sequence_mut())
+                .ok_or_else(|| "'ingress' in tunnel config must be a YAML sequence".to_string())?;
+
+            // Format target service URL
+            let service_url = format!("http://localhost:{}", port);
+
+            // Check existing ingress rules: enforce one-to-one mapping between domain and service_url
+            let mut found = false;
+            for rule in ingress_seq.iter() {
+                if is_catch_all_404_rule(rule) {
+                    continue;
+                }
+                let hostname = rule_hostname(rule);
+                let existing_service = rule_service(rule);
+                let matches_domain = hostname.is_some_and(|h| h.eq_ignore_ascii_case(domain));
+                let matches_service = existing_service == Some(service_url.as_str());
+
+                if matches_domain {
+                    if matches_service {
+                        found = true;
+                    } else {
+                        return Err(format!(
+                            "Domain '{}' is already routed in tunnel config to '{}' (expected '{}'); refusing to overwrite existing ingress rule (no changes were applied)",
+                            domain,
+                            existing_service.unwrap_or("<missing>"),
+                            service_url
+                        ));
+                    }
+                } else if matches_service {
+                    return Err(format!(
+                        "Service '{}' for application '{}' is already routed in tunnel config via '{}' (cannot also route '{}'); manually remove or update the conflicting ingress rule before exposing (no changes were applied)",
+                        service_url,
+                        app_name,
+                        hostname
+                            .filter(|h| !h.trim().is_empty())
+                            .unwrap_or("<no hostname>"),
+                        domain
+                    ));
+                }
+            }
+
+            if !found {
+                let mut new_rule = Mapping::new();
+                new_rule.insert(
+                    Value::String("hostname".to_string()),
+                    Value::String(domain.to_string()),
+                );
+                new_rule.insert(
+                    Value::String("service".to_string()),
+                    Value::String(service_url),
+                );
+
+                // Insert before exact catch-all http_status:404 rule if present
+                if let Some(last_pos) = ingress_seq.iter().rposition(is_catch_all_404_rule) {
+                    ingress_seq.insert(last_pos, Value::Mapping(new_rule));
+                } else {
+                    ingress_seq.push(Value::Mapping(new_rule));
+                }
+            }
+
+            // Ensure exact catch-all http_status:404 rule exists
+            let has_404 = ingress_seq.iter().any(is_catch_all_404_rule);
+
+            if !has_404 {
+                let mut catch_all = Mapping::new();
+                catch_all.insert(
+                    Value::String("service".to_string()),
+                    Value::String("http_status:404".to_string()),
+                );
+                ingress_seq.push(Value::Mapping(catch_all));
+            }
+
+            let updated_yaml = serde_yaml::to_string(&doc)
+                .map_err(|e| format!("Failed to serialize updated tunnel YAML: {}", e))?;
+
+            // 8. Pre-flight Sandboxed Ingress Validation (fail closed)
+            validate_ingress_yaml(runner, &updated_yaml, ".cloudflared-validate-")?;
+
+            let mut completed_changes: Vec<String> = Vec::new();
+
+            // 9. Persist registry tunnel metadata BEFORE mutating local YAML or live services
+            // so a partial live route cannot become untracked and let delete recycle the port.
+            let previous_tunnel = match self.persist_tunnel_metadata_unlocked(
+                target,
+                app_name,
+                Some(domain.to_string()),
+                &mut fixed,
+                &mut canonical,
+                &machines,
+            ) {
+                Ok(prev) => prev,
+                Err((e, primary_modified)) => {
+                    if primary_modified {
+                        completed_changes.push(format!(
+                            "recorded tunnel metadata '{}' for '{}' in registry",
+                            domain, app_name
+                        ));
+                    }
+                    return Err(format_partial_failure(
+                        &format!(
+                            "Failed to update registry tunnel metadata for '{}': {}",
+                            app_name, e
+                        ),
+                        &completed_changes,
+                    ));
+                }
+            };
+
+            // 10. Atomically replace local tunnel config (temp file in same directory, preserve mode)
+            if let Err(write_err) =
+                atomic_replace_yaml_preserving_mode(tunnel_config_path, &updated_yaml)
+            {
+                // Local YAML was not modified or truncated; roll back newly written registry metadata
+                if previous_tunnel.as_deref() != Some(domain) {
+                    if let Err((rb_err, _)) = self.persist_tunnel_metadata_unlocked(
+                        target,
+                        app_name,
+                        previous_tunnel,
+                        &mut fixed,
+                        &mut canonical,
+                        &machines,
+                    ) {
+                        completed_changes.push(format!(
+                            "recorded tunnel metadata '{}' for '{}' in registry (rollback failed: {})",
+                            domain, app_name, rb_err
+                        ));
+                    }
+                }
+                return Err(format_partial_failure(
+                    &format!(
+                        "Failed to write updated tunnel config ({}): {}",
+                        tunnel_config_path.display(),
+                        write_err
+                    ),
+                    &completed_changes,
+                ));
+            }
+
+            completed_changes.push(format!(
+                "recorded tunnel metadata '{}' for '{}' in registry",
+                domain, app_name
+            ));
+            completed_changes.push(format!(
+                "updated local tunnel config ({})",
+                tunnel_config_path.display()
+            ));
+
+            // 11. Copy to system config if appropriate (fail closed)
+            copy_to_system_config(
+                runner,
+                tunnel_config_path,
+                system_config_path,
+                &mut completed_changes,
+            )?;
+
+            // 12. Route DNS (fail closed)
+            let dns_args = os_args(["tunnel", "route", "dns", &tunnel_id, domain]);
+            let dns_output = runner.run("cloudflared", &dns_args).map_err(|e| {
+                format_partial_failure(
+                    &format!(
+                        "Failed to execute 'cloudflared' for DNS routing of '{}': {}",
+                        domain, e
+                    ),
+                    &completed_changes,
+                )
+            })?;
+            if !dns_output.status.success() {
+                return Err(format_partial_failure(
+                    &format_command_failure(
+                        &format!("Cloudflare DNS routing for '{}'", domain),
+                        &dns_output,
+                    ),
+                    &completed_changes,
+                ));
+            }
+            completed_changes.push(format!(
+                "routed DNS for '{}' on tunnel '{}'",
+                domain, tunnel_id
+            ));
+
+            // 13. Kickstart / restart daemon (fail closed)
+            restart_cloudflared_daemon(runner, &mut completed_changes)?;
+
+            Ok(ExposeResult {
+                url: format!("https://{}", domain),
+                port,
+            })
         })
     }
 
@@ -550,235 +958,257 @@ impl<'a> TunnelManager<'a> {
         system_config_path: &Path,
         runner: &dyn CommandRunner,
     ) -> Result<UnexposeResult, String> {
-        let all_entries = self.registry.try_get_all_merged()?;
-        let entry = all_entries
-            .iter()
-            .find(|item| item.name == app_name)
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "Application '{}' is not registered in portctl registry.",
-                    app_name
-                )
-            })?;
+        self.registry.with_write_lock(|| {
+            let mut fixed = self.registry.try_load_fixed_services()?;
+            let mut canonical = self.registry.try_load_canonical_apps()?;
+            let machines = self.registry.try_load_all_machines()?;
+            let all_entries = PortRegistry::merge_state(&fixed, &canonical, &machines);
 
-        let port = entry.port;
-        let service_url = format!("http://localhost:{}", port);
-        let registered_domain = entry.tunnel.as_deref();
+            let entry = all_entries
+                .iter()
+                .find(|item| item.name == app_name)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Application '{}' is not registered in portctl registry.",
+                        app_name
+                    )
+                })?;
 
-        let target_domain = match domain_opt {
-            Some(req_domain) => {
-                if !is_valid_rfc1123_domain(req_domain) {
-                    return Err(format!(
-                        "Domain '{}' is invalid according to RFC 1123.",
-                        req_domain
-                    ));
-                }
-                if let Some(reg_domain) = registered_domain {
-                    if !req_domain.eq_ignore_ascii_case(reg_domain) {
+            // Fail closed on unsupported registry scopes before any side effects
+            let target =
+                resolve_metadata_target(app_name, &entry, &canonical, &fixed, &machines, true)?;
+
+            let port = entry.port;
+            let service_url = format!("http://localhost:{}", port);
+            let registered_domain = active_tunnel(&entry.tunnel);
+
+            let target_domain = match domain_opt {
+                Some(req_domain) => {
+                    if !is_valid_rfc1123_domain(req_domain) {
                         return Err(format!(
-                            "Requested domain '{}' does not match registered tunnel domain '{}' for application '{}' (no changes were applied)",
-                            req_domain, reg_domain, app_name
+                            "Domain '{}' is invalid according to RFC 1123.",
+                            req_domain
                         ));
                     }
+                    if let Some(reg_domain) = registered_domain {
+                        if !req_domain.eq_ignore_ascii_case(reg_domain) {
+                            return Err(format!(
+                                "Requested domain '{}' does not match registered tunnel domain '{}' for application '{}' (no changes were applied)",
+                                req_domain, reg_domain, app_name
+                            ));
+                        }
+                    }
+                    req_domain
                 }
-                req_domain
-            }
-            None => match registered_domain {
-                Some(reg_domain) => reg_domain,
-                None => {
-                    return Err(format!(
-                        "Application '{}' has no registered tunnel domain; specify --domain <domain> to unexpose a specific route (no changes were applied)",
-                        app_name
-                    ));
-                }
-            },
-        };
+                None => match registered_domain {
+                    Some(reg_domain) => reg_domain,
+                    None => {
+                        return Err(format!(
+                            "Application '{}' has no registered tunnel domain; specify --domain <domain> to unexpose a specific route (no changes were applied)",
+                            app_name
+                        ));
+                    }
+                },
+            };
 
-        if let Some(other) = all_entries.iter().find(|item| {
-            item.name != app_name
-                && item
-                    .tunnel
-                    .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case(target_domain))
-        }) {
-            return Err(format!(
-                "Domain '{}' is registered to application '{}' (port {}), not '{}' (port {}) (no changes were applied)",
-                target_domain, other.name, other.port, app_name, port
-            ));
-        }
-
-        if !tunnel_config_path.exists() {
-            return Err(format!(
-                "Cloudflare Tunnel config file not found at: {:?}",
-                tunnel_config_path
-            ));
-        }
-
-        let raw_yaml = fs::read_to_string(tunnel_config_path)
-            .map_err(|e| format!("Failed to read tunnel config: {}", e))?;
-
-        let mut doc: Value =
-            serde_yaml::from_str(&raw_yaml).map_err(|e| format!("Failed to parse YAML: {}", e))?;
-
-        let root_map = doc
-            .as_mapping_mut()
-            .ok_or_else(|| "Tunnel config root must be a YAML mapping".to_string())?;
-
-        let ingress_key = Value::String("ingress".to_string());
-        let ingress_seq = root_map
-            .get_mut(&ingress_key)
-            .and_then(|v| v.as_sequence_mut())
-            .ok_or_else(|| "No ingress configuration found in tunnel config".to_string())?;
-
-        let mut matching_rules = 0usize;
-        let mut mismatched_domain_services: Vec<String> = Vec::new();
-        let mut other_service_hostnames: Vec<String> = Vec::new();
-
-        for rule in ingress_seq.iter() {
-            if is_catch_all_404_rule(rule) {
-                continue;
-            }
-            let hostname = rule_hostname(rule);
-            let service = rule_service(rule);
-            let matches_domain = hostname.is_some_and(|h| h.eq_ignore_ascii_case(target_domain));
-            let matches_service = service == Some(service_url.as_str());
-
-            match (matches_domain, matches_service) {
-                (true, true) => matching_rules += 1,
-                (true, false) => {
-                    mismatched_domain_services.push(service.unwrap_or("<missing>").to_string());
-                }
-                (false, true) => {
-                    other_service_hostnames.push(hostname.unwrap_or("<no hostname>").to_string());
-                }
-                (false, false) => {}
-            }
-        }
-
-        if !mismatched_domain_services.is_empty() {
-            return Err(format!(
-                "Ingress mismatch for '{}' (expected {}): domain '{}' points to {} (no changes were applied)",
+            if let Some((owner_name, owner_port)) = find_other_domain_owner(
                 app_name,
-                service_url,
                 target_domain,
-                mismatched_domain_services.join(", ")
-            ));
-        }
-
-        if matching_rules == 0 {
-            if !other_service_hostnames.is_empty() {
+                &all_entries,
+                &fixed,
+                &canonical,
+                &machines,
+            ) {
                 return Err(format!(
-                    "Ingress mismatch for '{}' ({}): domain '{}' was not found, while service is routed under {} (no changes were applied)",
+                    "Domain '{}' is registered to application '{}' (port {}), not '{}' (port {}) (no changes were applied)",
+                    target_domain, owner_name, owner_port, app_name, port
+                ));
+            }
+
+            if !tunnel_config_path.exists() {
+                return Err(format!(
+                    "Cloudflare Tunnel config file not found at: {:?}",
+                    tunnel_config_path
+                ));
+            }
+
+            let raw_yaml = fs::read_to_string(tunnel_config_path)
+                .map_err(|e| format!("Failed to read tunnel config: {}", e))?;
+
+            let mut doc: Value = serde_yaml::from_str(&raw_yaml)
+                .map_err(|e| format!("Failed to parse YAML: {}", e))?;
+
+            let root_map = doc
+                .as_mapping_mut()
+                .ok_or_else(|| "Tunnel config root must be a YAML mapping".to_string())?;
+
+            let ingress_key = Value::String("ingress".to_string());
+            let ingress_seq = root_map
+                .get_mut(&ingress_key)
+                .and_then(|v| v.as_sequence_mut())
+                .ok_or_else(|| "No ingress configuration found in tunnel config".to_string())?;
+
+            let mut matching_rules = 0usize;
+            let mut mismatched_domain_services: Vec<String> = Vec::new();
+            let mut other_service_hostnames: Vec<String> = Vec::new();
+
+            for rule in ingress_seq.iter() {
+                if is_catch_all_404_rule(rule) {
+                    continue;
+                }
+                let hostname = rule_hostname(rule);
+                let service = rule_service(rule);
+                let matches_domain =
+                    hostname.is_some_and(|h| h.eq_ignore_ascii_case(target_domain));
+                let matches_service = service == Some(service_url.as_str());
+
+                match (matches_domain, matches_service) {
+                    (true, true) => matching_rules += 1,
+                    (true, false) => {
+                        mismatched_domain_services.push(service.unwrap_or("<missing>").to_string());
+                    }
+                    (false, true) => {
+                        other_service_hostnames.push(
+                            hostname
+                                .filter(|h| !h.trim().is_empty())
+                                .unwrap_or("<no hostname>")
+                                .to_string(),
+                        );
+                    }
+                    (false, false) => {}
+                }
+            }
+
+            if !mismatched_domain_services.is_empty() {
+                return Err(format!(
+                    "Ingress mismatch for '{}' (expected {}): domain '{}' points to {} (no changes were applied)",
                     app_name,
                     service_url,
                     target_domain,
-                    other_service_hostnames.join(", ")
+                    mismatched_domain_services.join(", ")
                 ));
             }
-            if registered_domain.is_none() {
+
+            if !other_service_hostnames.is_empty() {
+                if matching_rules == 0 {
+                    return Err(format!(
+                        "Ingress mismatch for '{}' ({}): domain '{}' was not found, while service is routed under {}; tunnel metadata was kept; manually remove or update the conflicting ingress rule(s) in tunnel config before unexposing (no changes were applied)",
+                        app_name,
+                        service_url,
+                        target_domain,
+                        other_service_hostnames.join(", ")
+                    ));
+                }
+                return Err(format!(
+                    "Ingress mismatch for '{}' ({}): service is also routed under {} in addition to '{}'; refusing to unexpose or clear tunnel metadata while another ingress route uses this port; manually remove or update the extra ingress rule(s) in tunnel config and retry (no changes were applied)",
+                    app_name,
+                    service_url,
+                    other_service_hostnames.join(", "),
+                    target_domain
+                ));
+            }
+
+            if matching_rules == 0 && registered_domain.is_none() {
                 return Err(format!(
                     "No matching ingress rule found for '{}' ({}) and domain '{}' (no changes were applied)",
                     app_name, service_url, target_domain
                 ));
             }
-        }
 
-        let initial_len = ingress_seq.len();
+            let initial_len = ingress_seq.len();
 
-        // Retain all rules except those matching BOTH the intended domain and registered app service
-        ingress_seq.retain(|rule| {
-            if is_catch_all_404_rule(rule) {
-                return true;
+            // Retain all rules except those matching BOTH the intended domain and registered app service
+            ingress_seq.retain(|rule| {
+                if is_catch_all_404_rule(rule) {
+                    return true;
+                }
+                let matches_domain =
+                    rule_hostname(rule).is_some_and(|h| h.eq_ignore_ascii_case(target_domain));
+                let matches_service = rule_service(rule) == Some(service_url.as_str());
+                !(matches_domain && matches_service)
+            });
+
+            let removed = initial_len - ingress_seq.len();
+
+            // Defense in depth: never clear metadata if a route for target_domain or service_url is still present
+            let route_still_present = ingress_seq.iter().any(|rule| {
+                !is_catch_all_404_rule(rule)
+                    && (rule_hostname(rule).is_some_and(|h| h.eq_ignore_ascii_case(target_domain))
+                        || rule_service(rule) == Some(service_url.as_str()))
+            });
+            if route_still_present {
+                return Err(format!(
+                    "Refusing to clear tunnel metadata for '{}': ingress route for '{}' is still present in tunnel config (no changes were applied)",
+                    app_name, target_domain
+                ));
             }
-            let matches_domain =
-                rule_hostname(rule).is_some_and(|h| h.eq_ignore_ascii_case(target_domain));
-            let matches_service = rule_service(rule) == Some(service_url.as_str());
-            !(matches_domain && matches_service)
-        });
 
-        let removed = initial_len - ingress_seq.len();
+            let mut completed_changes: Vec<String> = Vec::new();
 
-        // Defense in depth: never clear metadata if a route for target_domain is still present
-        let route_still_present = ingress_seq.iter().any(|rule| {
-            !is_catch_all_404_rule(rule)
-                && rule_hostname(rule).is_some_and(|h| h.eq_ignore_ascii_case(target_domain))
-        });
-        if route_still_present {
-            return Err(format!(
-                "Refusing to clear tunnel metadata for '{}': ingress route for '{}' is still present in tunnel config (no changes were applied)",
-                app_name, target_domain
-            ));
-        }
+            if removed > 0 {
+                let updated_yaml = serde_yaml::to_string(&doc)
+                    .map_err(|e| format!("Failed to serialize updated tunnel YAML: {}", e))?;
 
-        let mut completed_changes: Vec<String> = Vec::new();
+                // Pre-flight validation (fail closed)
+                validate_ingress_yaml(runner, &updated_yaml, ".cloudflared-unexpose-")?;
 
-        if removed > 0 {
-            let updated_yaml = serde_yaml::to_string(&doc)
-                .map_err(|e| format!("Failed to serialize updated tunnel YAML: {}", e))?;
+                // Atomically replace local config (temp file in same directory, preserve mode)
+                atomic_replace_yaml_preserving_mode(tunnel_config_path, &updated_yaml).map_err(
+                    |e| {
+                        format_partial_failure(
+                            &format!(
+                                "Failed to write updated tunnel config ({}): {}",
+                                tunnel_config_path.display(),
+                                e
+                            ),
+                            &completed_changes,
+                        )
+                    },
+                )?;
+                completed_changes.push(format!(
+                    "updated local tunnel config ({})",
+                    tunnel_config_path.display()
+                ));
+            } else {
+                validate_ingress_yaml(runner, &raw_yaml, ".cloudflared-unexpose-")?;
+            }
 
-            // Pre-flight validation (fail closed)
-            validate_ingress_yaml(runner, &updated_yaml, ".cloudflared-unexpose-")?;
+            // Copy to system config if appropriate (fail closed)
+            copy_to_system_config(
+                runner,
+                tunnel_config_path,
+                system_config_path,
+                &mut completed_changes,
+            )?;
 
-            // Write updated local config
-            fs::write(tunnel_config_path, &updated_yaml).map_err(|e| {
-                format_partial_failure(
+            // Kickstart / restart daemon (fail closed)
+            restart_cloudflared_daemon(runner, &mut completed_changes)?;
+
+            // Clear tunnel domain in registry only after route removal & reload succeed
+            if let Err((e, _)) = self.persist_tunnel_metadata_unlocked(
+                target,
+                app_name,
+                None,
+                &mut fixed,
+                &mut canonical,
+                &machines,
+            ) {
+                return Err(format_partial_failure(
                     &format!(
-                        "Failed to write updated tunnel config ({}): {}",
-                        tunnel_config_path.display(),
-                        e
+                        "Failed to clear registry tunnel metadata for '{}': {}",
+                        app_name, e
                     ),
                     &completed_changes,
-                )
-            })?;
-            completed_changes.push(format!(
-                "updated local tunnel config ({})",
-                tunnel_config_path.display()
-            ));
-        } else {
-            validate_ingress_yaml(runner, &raw_yaml, ".cloudflared-unexpose-")?;
-        }
-
-        // Copy to system config if appropriate (fail closed)
-        copy_to_system_config(
-            runner,
-            tunnel_config_path,
-            system_config_path,
-            &mut completed_changes,
-        )?;
-
-        // Kickstart / restart daemon (fail closed)
-        restart_cloudflared_daemon(runner, &mut completed_changes)?;
-
-        // Clear tunnel domain in registry only after route removal & reload succeed
-        let reg_res = self.registry.update_canonical_apps(|canonical| {
-            if let Some(app) = canonical.apps.get_mut(app_name) {
-                app.tunnel = None;
-                Ok(())
-            } else if entry.scope == "canonical-global" {
-                Err(format!(
-                    "Application '{}' was not found in canonical-apps.json",
-                    app_name
-                ))
-            } else {
-                Ok(())
+                ));
             }
-        });
-        if let Err(e) = reg_res {
-            return Err(format_partial_failure(
-                &format!(
-                    "Failed to clear registry tunnel metadata for '{}': {}",
-                    app_name, e
-                ),
-                &completed_changes,
-            ));
-        }
 
-        Ok(UnexposeResult {
-            app_name: app_name.to_string(),
-            domain: Some(target_domain.to_string()),
-            port,
-            rules_removed: removed,
+            Ok(UnexposeResult {
+                app_name: app_name.to_string(),
+                domain: Some(target_domain.to_string()),
+                port,
+                rules_removed: removed,
+            })
         })
     }
 }
@@ -800,9 +1230,14 @@ impl<'a> TunnelProvider for TunnelManager<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{CanonicalAppItem, CanonicalAppsFile};
+    use crate::registry::{
+        CanonicalAppItem, CanonicalAppsFile, FixedServiceItem, FixedServicesFile,
+        MachineAllocationItem,
+    };
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
+    use std::time::Duration;
 
     enum MockStep {
         Ok,
@@ -960,8 +1395,15 @@ mod tests {
         assert!(err.contains("Copying tunnel config"));
         assert!(err.contains("sudo cp denied"));
         assert!(err.contains("Partial changes already applied"));
+        assert!(err.contains("recorded tunnel metadata"));
         assert!(err.contains("updated local tunnel config"));
-        assert!(registry.find_by_name("demo-app").unwrap().tunnel.is_none());
+        // Partial local route must remain tracked so delete cannot recycle the port
+        assert_eq!(
+            registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
+            Some("demo.example.com")
+        );
+        let del_err = registry.delete_app("demo-app").unwrap_err();
+        assert!(del_err.contains("associated with tunnel"));
     }
 
     #[test]
@@ -989,9 +1431,16 @@ mod tests {
         assert!(err.contains("Cloudflare DNS routing"));
         assert!(err.contains("dns route conflict"));
         assert!(err.contains("Partial changes already applied"));
+        assert!(err.contains("recorded tunnel metadata"));
         assert!(err.contains("updated local tunnel config"));
         assert!(err.contains("copied tunnel config to system path"));
-        assert!(registry.find_by_name("demo-app").unwrap().tunnel.is_none());
+        // Partial route must remain tracked so delete cannot recycle the port
+        assert_eq!(
+            registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
+            Some("demo.example.com")
+        );
+        let del_err = registry.delete_app("demo-app").unwrap_err();
+        assert!(del_err.contains("associated with tunnel"));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1021,26 +1470,55 @@ mod tests {
         assert!(err.contains("Restarting cloudflared daemon"));
         assert!(err.contains("daemon restart err"));
         assert!(err.contains("Partial changes already applied"));
+        assert!(err.contains("recorded tunnel metadata"));
         assert!(err.contains("updated local tunnel config"));
         assert!(err.contains("copied tunnel config to system path"));
         assert!(err.contains("routed DNS"));
-        assert!(registry.find_by_name("demo-app").unwrap().tunnel.is_none());
+        // Partial live route stays tracked so delete cannot recycle the port
+        assert_eq!(
+            registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
+            Some("demo.example.com")
+        );
+        let del_err = registry.delete_app("demo-app").unwrap_err();
+        assert!(del_err.contains("associated with tunnel"));
+
+        // Re-exposing the same domain is idempotent and can recover
+        let retry_runner =
+            MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        let retry_res = tm
+            .expose_with(
+                "demo-app",
+                "demo.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &retry_runner,
+            )
+            .unwrap();
+        assert_eq!(retry_res.url, "https://demo.example.com");
+
+        // Unexpose cleans up and allows delete afterward
+        let unexpose_runner = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        tm.unexpose_with("demo-app", None, &local_cfg, &sys_cfg, &unexpose_runner)
+            .unwrap();
+        assert!(registry.delete_app("demo-app").unwrap().is_some());
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_expose_fails_closed_on_registry_error_and_reports_partial_changes() {
+    fn test_expose_fails_closed_on_registry_error_without_creating_untracked_route() {
         let tmp = tempfile::tempdir().unwrap();
         let (registry, local_cfg, sys_cfg) = setup_fixture(&tmp, "demo-app", 4123, None);
+        let before = fs::read_to_string(&local_cfg).unwrap();
 
         // Make registry directory read-only so atomic_write_json cannot create temp file
         fs::set_permissions(&registry.registry_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
         let runner = MockRunner::new(vec![
             MockStep::Ok, // validate
-            MockStep::Ok, // copy
-            MockStep::Ok, // dns
-            MockStep::Ok, // restart
+            MockStep::Ok, // copy (must not be reached)
+            MockStep::Ok, // dns (must not be reached)
+            MockStep::Ok, // restart (must not be reached)
         ]);
         let tm = TunnelManager::new(&registry);
         let err = tm
@@ -1058,9 +1536,10 @@ mod tests {
         fs::set_permissions(&registry.registry_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         assert!(err.contains("Failed to update registry tunnel metadata"));
-        assert!(err.contains("Partial changes already applied"));
-        assert!(err.contains("updated local tunnel config"));
-        assert!(err.contains("routed DNS"));
+        assert!(err.contains("no changes were applied"));
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), before);
+        assert_eq!(runner.calls().len(), 1);
+        assert!(registry.find_by_name("demo-app").unwrap().tunnel.is_none());
     }
 
     #[test]
@@ -1276,12 +1755,38 @@ mod tests {
 
         let local_cfg = tmp.path().join("local-config.yml");
         let sys_cfg = tmp.path().join("system-config.yml");
-        let yaml = "tunnel: test-tunnel-id\ningress:\n  - hostname: a.example.com\n    service: http://localhost:4040\n  - hostname: extra.example.com\n    service: http://localhost:4040\n  - hostname: b.example.com\n    service: http://localhost:4050\n  - service: http_status:404\n";
-        fs::write(&local_cfg, yaml).unwrap();
-        fs::write(&sys_cfg, yaml).unwrap();
+        let conflicting_yaml = "tunnel: test-tunnel-id\ningress:\n  - hostname: a.example.com\n    service: http://localhost:4040\n  - hostname: extra.example.com\n    service: http://localhost:4040\n  - hostname: b.example.com\n    service: http://localhost:4050\n  - service: http_status:404\n";
+        fs::write(&local_cfg, conflicting_yaml).unwrap();
+        fs::write(&sys_cfg, conflicting_yaml).unwrap();
+
+        let tm = TunnelManager::new(&registry);
+
+        // 1. Refuse unexpose without side effects when the same service has another hostname
+        let fail_runner = MockRunner::new(vec![]);
+        let err = tm
+            .unexpose_with("app-a", None, &local_cfg, &sys_cfg, &fail_runner)
+            .unwrap_err();
+        assert!(err.contains("extra.example.com"));
+        assert!(err.contains("manually"));
+        assert!(err.contains("no changes were applied"));
+        assert!(fail_runner.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), conflicting_yaml);
+        assert_eq!(fs::read_to_string(&sys_cfg).unwrap(), conflicting_yaml);
+        assert_eq!(
+            registry.find_by_name("app-a").unwrap().tunnel.as_deref(),
+            Some("a.example.com")
+        );
+        assert_eq!(
+            registry.find_by_name("app-b").unwrap().tunnel.as_deref(),
+            Some("b.example.com")
+        );
+
+        // 2. After manually dropping the conflicting extra route, normal removal succeeds and preserves app-b
+        let cleaned_yaml = "tunnel: test-tunnel-id\ningress:\n  - hostname: a.example.com\n    service: http://localhost:4040\n  - hostname: b.example.com\n    service: http://localhost:4050\n  - service: http_status:404\n";
+        fs::write(&local_cfg, cleaned_yaml).unwrap();
+        fs::write(&sys_cfg, cleaned_yaml).unwrap();
 
         let runner = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok]);
-        let tm = TunnelManager::new(&registry);
         let res = tm
             .unexpose_with("app-a", None, &local_cfg, &sys_cfg, &runner)
             .unwrap();
@@ -1295,12 +1800,10 @@ mod tests {
 
         let doc: Value = serde_yaml::from_str(&fs::read_to_string(&local_cfg).unwrap()).unwrap();
         let ingress = doc.get("ingress").unwrap().as_sequence().unwrap();
-        assert_eq!(ingress.len(), 3);
-        assert_eq!(rule_hostname(&ingress[0]), Some("extra.example.com"));
-        assert_eq!(rule_service(&ingress[0]), Some("http://localhost:4040"));
-        assert_eq!(rule_hostname(&ingress[1]), Some("b.example.com"));
-        assert_eq!(rule_service(&ingress[1]), Some("http://localhost:4050"));
-        assert!(is_catch_all_404_rule(&ingress[2]));
+        assert_eq!(ingress.len(), 2);
+        assert_eq!(rule_hostname(&ingress[0]), Some("b.example.com"));
+        assert_eq!(rule_service(&ingress[0]), Some("http://localhost:4050"));
+        assert!(is_catch_all_404_rule(&ingress[1]));
     }
 
     #[test]
@@ -1515,5 +2018,784 @@ mod tests {
                 .as_deref(),
             Some("demo4040.example.com")
         );
+        assert!(registry.delete_app("demo-4040").is_err());
+    }
+
+    struct SerialTrackingRunner {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        delay: Duration,
+        steps: Mutex<VecDeque<MockStep>>,
+        on_first_call: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl SerialTrackingRunner {
+        fn new(
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            delay: Duration,
+            steps: Vec<MockStep>,
+            on_first_call: Option<mpsc::Sender<()>>,
+        ) -> Self {
+            Self {
+                in_flight,
+                max_in_flight,
+                delay,
+                steps: Mutex::new(VecDeque::from(steps)),
+                on_first_call: Mutex::new(on_first_call),
+            }
+        }
+    }
+
+    impl CommandRunner for SerialTrackingRunner {
+        fn run(&self, _program: &str, _args: &[OsString]) -> Result<Output, std::io::Error> {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+
+            if let Some(tx) = self.on_first_call.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(MockStep::Ok);
+
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            match step {
+                MockStep::Ok => Ok(Output {
+                    status: exit_status_from_code(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }),
+                MockStep::FailStatus(code, stderr) => Ok(Output {
+                    status: exit_status_from_code(code),
+                    stdout: Vec::new(),
+                    stderr: stderr.as_bytes().to_vec(),
+                }),
+                MockStep::SpawnErr(msg) => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    msg.to_string(),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn test_concurrent_expose_serializes_and_preserves_both_yaml_writes_and_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_dir = tmp.path().join("registry");
+        let cfg_dir = tmp.path().join("config");
+        let registry = PortRegistry::with_dirs(reg_dir.clone(), cfg_dir.clone());
+
+        let mut apps = CanonicalAppsFile::default();
+        apps.apps.insert(
+            "app-a".to_string(),
+            CanonicalAppItem {
+                port: 4101,
+                tunnel: None,
+                repo: None,
+                description: None,
+            },
+        );
+        apps.apps.insert(
+            "app-b".to_string(),
+            CanonicalAppItem {
+                port: 4102,
+                tunnel: None,
+                repo: None,
+                description: None,
+            },
+        );
+        registry.save_canonical_apps(&apps).unwrap();
+
+        let local_cfg = tmp.path().join("local-config.yml");
+        let sys_cfg = tmp.path().join("system-config.yml");
+        let yaml = "tunnel: test-tunnel-id\ningress:\n  - service: http_status:404\n";
+        fs::write(&local_cfg, yaml).unwrap();
+        fs::write(&sys_cfg, yaml).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let h1 = {
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let reg_dir = reg_dir.clone();
+            let cfg_dir = cfg_dir.clone();
+            let local_cfg = local_cfg.clone();
+            let sys_cfg = sys_cfg.clone();
+            std::thread::spawn(move || {
+                let reg = PortRegistry::with_dirs(reg_dir, cfg_dir);
+                let tm = TunnelManager::new(&reg);
+                let runner = SerialTrackingRunner::new(
+                    in_flight,
+                    max_in_flight,
+                    Duration::from_millis(25),
+                    vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok],
+                    None,
+                );
+                barrier.wait();
+                tm.expose_with(
+                    "app-a",
+                    "a.example.com",
+                    false,
+                    &local_cfg,
+                    &sys_cfg,
+                    &runner,
+                )
+            })
+        };
+
+        let h2 = {
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let reg_dir = reg_dir.clone();
+            let cfg_dir = cfg_dir.clone();
+            let local_cfg = local_cfg.clone();
+            let sys_cfg = sys_cfg.clone();
+            std::thread::spawn(move || {
+                let reg = PortRegistry::with_dirs(reg_dir, cfg_dir);
+                let tm = TunnelManager::new(&reg);
+                let runner = SerialTrackingRunner::new(
+                    in_flight,
+                    max_in_flight,
+                    Duration::from_millis(25),
+                    vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok],
+                    None,
+                );
+                barrier.wait();
+                tm.expose_with(
+                    "app-b",
+                    "b.example.com",
+                    false,
+                    &local_cfg,
+                    &sys_cfg,
+                    &runner,
+                )
+            })
+        };
+
+        assert!(h1.join().unwrap().is_ok());
+        assert!(h2.join().unwrap().is_ok());
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+        let doc: Value = serde_yaml::from_str(&fs::read_to_string(&local_cfg).unwrap()).unwrap();
+        let ingress = doc.get("ingress").unwrap().as_sequence().unwrap();
+        assert_eq!(ingress.len(), 3);
+        assert!(ingress.iter().any(|r| {
+            rule_hostname(r) == Some("a.example.com")
+                && rule_service(r) == Some("http://localhost:4101")
+        }));
+        assert!(ingress.iter().any(|r| {
+            rule_hostname(r) == Some("b.example.com")
+                && rule_service(r) == Some("http://localhost:4102")
+        }));
+        assert!(is_catch_all_404_rule(ingress.last().unwrap()));
+
+        assert_eq!(
+            registry.find_by_name("app-a").unwrap().tunnel.as_deref(),
+            Some("a.example.com")
+        );
+        assert_eq!(
+            registry.find_by_name("app-b").unwrap().tunnel.as_deref(),
+            Some("b.example.com")
+        );
+        let ports_json = fs::read_to_string(cfg_dir.join("ports.json")).unwrap();
+        assert!(ports_json.contains("a.example.com"));
+        assert!(ports_json.contains("b.example.com"));
+    }
+
+    #[test]
+    fn test_concurrent_expose_and_unexpose_serialize_without_lost_yaml_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_dir = tmp.path().join("registry");
+        let cfg_dir = tmp.path().join("config");
+        let registry = PortRegistry::with_dirs(reg_dir.clone(), cfg_dir.clone());
+
+        let mut apps = CanonicalAppsFile::default();
+        apps.apps.insert(
+            "app-a".to_string(),
+            CanonicalAppItem {
+                port: 4101,
+                tunnel: None,
+                repo: None,
+                description: None,
+            },
+        );
+        apps.apps.insert(
+            "app-b".to_string(),
+            CanonicalAppItem {
+                port: 4102,
+                tunnel: Some("b.example.com".to_string()),
+                repo: None,
+                description: None,
+            },
+        );
+        registry.save_canonical_apps(&apps).unwrap();
+
+        let local_cfg = tmp.path().join("local-config.yml");
+        let sys_cfg = tmp.path().join("system-config.yml");
+        let yaml = "tunnel: test-tunnel-id\ningress:\n  - hostname: b.example.com\n    service: http://localhost:4102\n  - service: http_status:404\n";
+        fs::write(&local_cfg, yaml).unwrap();
+        fs::write(&sys_cfg, yaml).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let h1 = {
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let reg_dir = reg_dir.clone();
+            let cfg_dir = cfg_dir.clone();
+            let local_cfg = local_cfg.clone();
+            let sys_cfg = sys_cfg.clone();
+            std::thread::spawn(move || {
+                let reg = PortRegistry::with_dirs(reg_dir, cfg_dir);
+                let tm = TunnelManager::new(&reg);
+                let runner = SerialTrackingRunner::new(
+                    in_flight,
+                    max_in_flight,
+                    Duration::from_millis(25),
+                    vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok],
+                    None,
+                );
+                barrier.wait();
+                tm.expose_with(
+                    "app-a",
+                    "a.example.com",
+                    false,
+                    &local_cfg,
+                    &sys_cfg,
+                    &runner,
+                )
+            })
+        };
+
+        let h2 = {
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let reg_dir = reg_dir.clone();
+            let cfg_dir = cfg_dir.clone();
+            let local_cfg = local_cfg.clone();
+            let sys_cfg = sys_cfg.clone();
+            std::thread::spawn(move || {
+                let reg = PortRegistry::with_dirs(reg_dir, cfg_dir);
+                let tm = TunnelManager::new(&reg);
+                let runner = SerialTrackingRunner::new(
+                    in_flight,
+                    max_in_flight,
+                    Duration::from_millis(25),
+                    vec![MockStep::Ok, MockStep::Ok, MockStep::Ok],
+                    None,
+                );
+                barrier.wait();
+                tm.unexpose_with("app-b", None, &local_cfg, &sys_cfg, &runner)
+            })
+        };
+
+        assert!(h1.join().unwrap().is_ok());
+        assert!(h2.join().unwrap().is_ok());
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+        let doc: Value = serde_yaml::from_str(&fs::read_to_string(&local_cfg).unwrap()).unwrap();
+        let ingress = doc.get("ingress").unwrap().as_sequence().unwrap();
+        assert_eq!(ingress.len(), 2);
+        assert_eq!(rule_hostname(&ingress[0]), Some("a.example.com"));
+        assert_eq!(rule_service(&ingress[0]), Some("http://localhost:4101"));
+        assert!(is_catch_all_404_rule(&ingress[1]));
+        assert_eq!(
+            registry.find_by_name("app-a").unwrap().tunnel.as_deref(),
+            Some("a.example.com")
+        );
+        assert!(registry.find_by_name("app-b").unwrap().tunnel.is_none());
+    }
+
+    #[test]
+    fn test_expose_waits_for_lock_and_rejects_stale_deleted_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_dir = tmp.path().join("registry");
+        let cfg_dir = tmp.path().join("config");
+        let (registry, local_cfg, sys_cfg) = setup_fixture(&tmp, "stale-app", 4123, None);
+        let before = fs::read_to_string(&local_cfg).unwrap();
+
+        let (lock_tx, lock_rx) = mpsc::channel::<()>();
+
+        let deleter = {
+            let reg_dir = reg_dir.clone();
+            let cfg_dir = cfg_dir.clone();
+            std::thread::spawn(move || {
+                let reg = PortRegistry::with_dirs(reg_dir, cfg_dir);
+                reg.with_write_lock(|| {
+                    lock_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    let fixed = reg.try_load_fixed_services()?;
+                    let mut canonical = reg.try_load_canonical_apps()?;
+                    let machines = reg.try_load_all_machines()?;
+                    canonical.apps.remove("stale-app");
+                    reg.write_canonical_apps_unlocked(&canonical)?;
+                    let merged = PortRegistry::merge_state(&fixed, &canonical, &machines);
+                    reg.write_ports_json_from_merged_unlocked(&merged)
+                })
+                .unwrap();
+            })
+        };
+
+        lock_rx.recv().unwrap();
+
+        let runner = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        let tm = TunnelManager::new(&registry);
+        let err = tm
+            .expose_with(
+                "stale-app",
+                "stale.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &runner,
+            )
+            .unwrap_err();
+
+        deleter.join().unwrap();
+
+        assert!(err.contains("is not registered"));
+        assert!(runner.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), before);
+    }
+
+    #[test]
+    fn test_concurrent_delete_waits_for_partial_expose_and_blocks_port_recycling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_dir = tmp.path().join("registry");
+        let cfg_dir = tmp.path().join("config");
+        let (registry, local_cfg, sys_cfg) = setup_fixture(&tmp, "race-app", 4123, None);
+
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let exposer = {
+            let reg_dir = reg_dir.clone();
+            let cfg_dir = cfg_dir.clone();
+            let local_cfg = local_cfg.clone();
+            let sys_cfg = sys_cfg.clone();
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            std::thread::spawn(move || {
+                let reg = PortRegistry::with_dirs(reg_dir, cfg_dir);
+                let tm = TunnelManager::new(&reg);
+                let runner = SerialTrackingRunner::new(
+                    in_flight,
+                    max_in_flight,
+                    Duration::from_millis(40),
+                    vec![
+                        MockStep::Ok,                          // validate
+                        MockStep::Ok,                          // copy
+                        MockStep::FailStatus(1, "dns failed"), // dns
+                    ],
+                    Some(started_tx),
+                );
+                tm.expose_with(
+                    "race-app",
+                    "race.example.com",
+                    false,
+                    &local_cfg,
+                    &sys_cfg,
+                    &runner,
+                )
+            })
+        };
+
+        started_rx.recv().unwrap();
+        let del_err = registry.delete_app("race-app").unwrap_err();
+        let expose_err = exposer.join().unwrap().unwrap_err();
+
+        assert!(expose_err.contains("Cloudflare DNS routing"));
+        assert!(del_err.contains("associated with tunnel"));
+        assert!(del_err.contains("race.example.com"));
+        assert_eq!(
+            registry.find_by_name("race-app").unwrap().tunnel.as_deref(),
+            Some("race.example.com")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_yaml_preserves_mode_and_does_not_truncate_on_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry =
+            PortRegistry::with_dirs(tmp.path().join("registry"), tmp.path().join("config"));
+        let mut apps = CanonicalAppsFile::default();
+        apps.apps.insert(
+            "demo-app".to_string(),
+            CanonicalAppItem {
+                port: 4123,
+                tunnel: None,
+                repo: None,
+                description: None,
+            },
+        );
+        registry.save_canonical_apps(&apps).unwrap();
+
+        let cfg_dir = tmp.path().join("yaml-dir");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let local_cfg = cfg_dir.join("local-config.yml");
+        let sys_cfg = tmp.path().join("system-config.yml");
+        let initial_yaml = "tunnel: test-tunnel-id\ningress:\n  - service: http_status:404\n";
+        fs::write(&local_cfg, initial_yaml).unwrap();
+        fs::write(&sys_cfg, initial_yaml).unwrap();
+        fs::set_permissions(&local_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let tm = TunnelManager::new(&registry);
+
+        // 1. Atomic write failure on expose (read-only parent dir) must not truncate YAML and must roll back metadata
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let fail_runner = MockRunner::new(vec![
+            MockStep::Ok, // validate
+            MockStep::Ok, // copy (must not run)
+            MockStep::Ok, // dns (must not run)
+            MockStep::Ok, // restart (must not run)
+        ]);
+        let expose_fail_err = tm
+            .expose_with(
+                "demo-app",
+                "demo.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &fail_runner,
+            )
+            .unwrap_err();
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(expose_fail_err.contains("Failed to write updated tunnel config"));
+        assert!(expose_fail_err.contains("no changes were applied"));
+        assert_eq!(fail_runner.calls().len(), 1);
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), initial_yaml);
+        assert_eq!(
+            fs::metadata(&local_cfg).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        assert!(registry.find_by_name("demo-app").unwrap().tunnel.is_none());
+
+        // 2. Happy-path expose preserves mode 0o640 and leaves no stray temp files
+        let ok_runner =
+            MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        tm.expose_with(
+            "demo-app",
+            "demo.example.com",
+            false,
+            &local_cfg,
+            &sys_cfg,
+            &ok_runner,
+        )
+        .unwrap();
+        let exposed_yaml = fs::read_to_string(&local_cfg).unwrap();
+        assert_eq!(
+            fs::metadata(&local_cfg).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        let dir_entries: Vec<_> = fs::read_dir(&cfg_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(dir_entries, vec!["local-config.yml".to_string()]);
+
+        // 3. Atomic write failure on unexpose must not truncate YAML and must preserve metadata
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let unexpose_fail_runner = MockRunner::new(vec![
+            MockStep::Ok, // validate
+            MockStep::Ok, // copy (must not run)
+            MockStep::Ok, // restart (must not run)
+        ]);
+        let unexpose_fail_err = tm
+            .unexpose_with(
+                "demo-app",
+                None,
+                &local_cfg,
+                &sys_cfg,
+                &unexpose_fail_runner,
+            )
+            .unwrap_err();
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(unexpose_fail_err.contains("Failed to write updated tunnel config"));
+        assert!(unexpose_fail_err.contains("no changes were applied"));
+        assert_eq!(unexpose_fail_runner.calls().len(), 1);
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), exposed_yaml);
+        assert_eq!(
+            fs::metadata(&local_cfg).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        assert_eq!(
+            registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
+            Some("demo.example.com")
+        );
+        assert!(registry.delete_app("demo-app").is_err());
+
+        // 4. Happy-path unexpose also preserves mode 0o640
+        let unexpose_ok_runner = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        tm.unexpose_with("demo-app", None, &local_cfg, &sys_cfg, &unexpose_ok_runner)
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&local_cfg).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+    }
+
+    #[test]
+    fn test_expose_rejects_changing_domain_without_unexposing_and_stealing_domains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry =
+            PortRegistry::with_dirs(tmp.path().join("registry"), tmp.path().join("config"));
+        let mut apps = CanonicalAppsFile::default();
+        apps.apps.insert(
+            "app-a".to_string(),
+            CanonicalAppItem {
+                port: 4040,
+                tunnel: Some("a.example.com".to_string()),
+                repo: None,
+                description: None,
+            },
+        );
+        apps.apps.insert(
+            "app-b".to_string(),
+            CanonicalAppItem {
+                port: 4050,
+                tunnel: None,
+                repo: None,
+                description: None,
+            },
+        );
+        registry.save_canonical_apps(&apps).unwrap();
+
+        let local_cfg = tmp.path().join("local-config.yml");
+        let sys_cfg = tmp.path().join("system-config.yml");
+        let yaml = "tunnel: test-tunnel-id\ningress:\n  - hostname: a.example.com\n    service: http://localhost:4040\n  - hostname: external.example.com\n    service: http://localhost:9000\n  - service: http_status:404\n";
+        fs::write(&local_cfg, yaml).unwrap();
+        fs::write(&sys_cfg, yaml).unwrap();
+
+        let tm = TunnelManager::new(&registry);
+
+        // 1. Changing domain on an already exposed app without unexposing -> reject
+        let runner1 = MockRunner::new(vec![]);
+        let err1 = tm
+            .expose_with(
+                "app-a",
+                "new-a.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &runner1,
+            )
+            .unwrap_err();
+        assert!(err1.contains("already exposed on domain 'a.example.com'"));
+        assert!(err1.contains("unexpose"));
+        assert!(runner1.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), yaml);
+        assert_eq!(
+            registry.find_by_name("app-a").unwrap().tunnel.as_deref(),
+            Some("a.example.com")
+        );
+
+        // 2. Stealing a domain registered to another app (case-insensitive) -> reject
+        let runner2 = MockRunner::new(vec![]);
+        let err2 = tm
+            .expose_with(
+                "app-b",
+                "A.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &runner2,
+            )
+            .unwrap_err();
+        assert!(err2.contains("already registered to application 'app-a'"));
+        assert!(runner2.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), yaml);
+        assert!(registry.find_by_name("app-b").unwrap().tunnel.is_none());
+
+        // 3. Stealing a domain already routed in tunnel YAML to another service (case-insensitive) -> reject
+        let runner3 = MockRunner::new(vec![]);
+        let err3 = tm
+            .expose_with(
+                "app-b",
+                "EXTERNAL.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &runner3,
+            )
+            .unwrap_err();
+        assert!(err3.contains("already routed in tunnel config"));
+        assert!(err3.contains("http://localhost:9000"));
+        assert!(runner3.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), yaml);
+        assert!(registry.find_by_name("app-b").unwrap().tunnel.is_none());
+    }
+
+    #[test]
+    fn test_expose_and_unexpose_support_fixed_scope_and_fail_closed_on_machine_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry =
+            PortRegistry::with_dirs(tmp.path().join("registry"), tmp.path().join("config"));
+
+        let mut fixed = FixedServicesFile::default();
+        fixed.services.insert(
+            "fixed-svc".to_string(),
+            FixedServiceItem {
+                port: 4201,
+                scope: Some("machine-local".to_string()),
+                category: Some("general".to_string()),
+                description: None,
+                tunnel: None,
+            },
+        );
+        registry.save_fixed_services(&fixed).unwrap();
+
+        registry
+            .save_machine_allocation(
+                "node-1",
+                "machine-app",
+                MachineAllocationItem {
+                    port: 4202,
+                    tunnel: None,
+                    repo: None,
+                    description: None,
+                    updated_at: None,
+                },
+            )
+            .unwrap();
+        registry
+            .save_machine_allocation(
+                "node-1",
+                "machine-exposed",
+                MachineAllocationItem {
+                    port: 4203,
+                    tunnel: Some("m.example.com".to_string()),
+                    repo: None,
+                    description: None,
+                    updated_at: None,
+                },
+            )
+            .unwrap();
+
+        let local_cfg = tmp.path().join("local-config.yml");
+        let sys_cfg = tmp.path().join("system-config.yml");
+        let initial_yaml = "tunnel: test-tunnel-id\ningress:\n  - hostname: m.example.com\n    service: http://localhost:4203\n  - service: http_status:404\n";
+        fs::write(&local_cfg, initial_yaml).unwrap();
+        fs::write(&sys_cfg, initial_yaml).unwrap();
+
+        let tm = TunnelManager::new(&registry);
+
+        // 1. Machine-scoped expose fails closed before any side effects
+        let runner_m1 = MockRunner::new(vec![]);
+        let err_m1 = tm
+            .expose_with(
+                "machine-app",
+                "m-app.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &runner_m1,
+            )
+            .unwrap_err();
+        assert!(err_m1.contains("unsupported registry scope"));
+        assert!(err_m1.contains("no changes were applied"));
+        assert!(runner_m1.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), initial_yaml);
+
+        // 2. Machine-scoped unexpose fails closed before any side effects
+        let runner_m2 = MockRunner::new(vec![]);
+        let err_m2 = tm
+            .unexpose_with("machine-exposed", None, &local_cfg, &sys_cfg, &runner_m2)
+            .unwrap_err();
+        assert!(err_m2.contains("unsupported registry scope"));
+        assert!(err_m2.contains("no changes were applied"));
+        assert!(runner_m2.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), initial_yaml);
+        assert_eq!(
+            registry
+                .find_by_name("machine-exposed")
+                .unwrap()
+                .tunnel
+                .as_deref(),
+            Some("m.example.com")
+        );
+
+        // 3. Fixed service scope persists and clears tunnel metadata via write_fixed_services_unlocked
+        let runner_f1 =
+            MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        tm.expose_with(
+            "fixed-svc",
+            "fixed.example.com",
+            false,
+            &local_cfg,
+            &sys_cfg,
+            &runner_f1,
+        )
+        .unwrap();
+        assert_eq!(
+            registry
+                .try_load_fixed_services()
+                .unwrap()
+                .services
+                .get("fixed-svc")
+                .unwrap()
+                .tunnel
+                .as_deref(),
+            Some("fixed.example.com")
+        );
+
+        let runner_f2 = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        tm.unexpose_with("fixed-svc", None, &local_cfg, &sys_cfg, &runner_f2)
+            .unwrap();
+        assert!(registry
+            .try_load_fixed_services()
+            .unwrap()
+            .services
+            .get("fixed-svc")
+            .unwrap()
+            .tunnel
+            .is_none());
+    }
+
+    #[test]
+    fn test_expose_fails_closed_on_corrupt_registry_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (registry, local_cfg, sys_cfg) = setup_fixture(&tmp, "demo-app", 4123, None);
+        let before = fs::read_to_string(&local_cfg).unwrap();
+
+        fs::write(registry.registry_dir.join("fixed-services.json"), "{broken").unwrap();
+
+        let runner = MockRunner::new(vec![]);
+        let tm = TunnelManager::new(&registry);
+        let err = tm
+            .expose_with(
+                "demo-app",
+                "demo.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &runner,
+            )
+            .unwrap_err();
+
+        assert!(err.contains("Corrupt JSON"));
+        assert!(runner.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), before);
     }
 }

@@ -14,6 +14,8 @@
 - Report malformed registry data and failed writes during updates.
 - Show multiple listeners and refuse to stop an ambiguous target.
 - Return a failing exit status when a child exits by signal or a tunnel operation fails.
+- Prevent deletion of exposed mappings until their routes have been removed.
+- Use a shared registry lock. Stop earlier portctl writers before upgrading.
 - Require archive checksum verification in the shell and PowerShell installers.
 
 ## [2.1.0] - 2026-10-25

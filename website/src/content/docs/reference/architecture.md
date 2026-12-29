@@ -28,6 +28,8 @@ protected ports and ports that appear busy. A fixed assignment can describe
 a service that is already running. Looking up a name returns its recorded
 number even if some other program has since bound the socket.
 
+Version 2.2 uses a lock inside the registry directory. Stop older portctl jobs
+before upgrading. Mixing older and newer writers can bypass coordination.
 The registry coordinates assignments made through portctl. Another process
 can still bind a port before your server starts. Use `portctl check` to
 inspect the current owner.

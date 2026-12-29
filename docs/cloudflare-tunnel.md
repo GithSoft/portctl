@@ -38,6 +38,12 @@ This operation edits ingress configuration, requests a DNS route and restarts
 the service on supported systems. It may require elevated permissions.
 `portctl assign api -d api.example.com` also attempts exposure.
 
+Use one hostname per registered service. Remove the old route before changing
+the hostname. If multiple rules point to the same local service, review them
+manually before retrying. Tunnel management supports canonical applications
+and fixed local services. Imported machine-specific allocations require manual
+route management.
+
 ## Remove a route
 
 ```sh
@@ -51,6 +57,9 @@ does not delete a DNS record.
 ## Recover from a partial change
 
 Check the YAML, DNS record, service status and local registry independently.
+A saved hostname can indicate a pending change. It does not prove that the
+public route works. Keep the registration until cleanup succeeds. The CLI
+blocks deletion when tunnel metadata exists to avoid reusing a published port.
 An error can occur after an earlier step has succeeded. Validate the active
 configuration with `cloudflared tunnel ingress validate` before retrying.
 Restore the backed-up file if necessary and verify the hostname from a client.
