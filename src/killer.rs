@@ -338,11 +338,7 @@ fn identity_matches_listener(listener: &Listener, identity: &ProcessIdentity) ->
 
     let l_is_numeric = l_user.chars().all(|c| c.is_ascii_digit());
     let i_is_numeric = i_user.chars().all(|c| c.is_ascii_digit());
-    if l_is_numeric == i_is_numeric && l_user != i_user {
-        return false;
-    }
-
-    true
+    l_is_numeric != i_is_numeric || l_user == i_user
 }
 
 fn identity_matches_probe(probe: &SocketProbe, identity: &ProcessIdentity) -> bool {

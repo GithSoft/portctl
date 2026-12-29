@@ -1,20 +1,15 @@
-# Security Policy 🔒
+# Security policy
 
-## Supported Versions
+Report security issues privately through
+[GitHub Security Advisories](https://github.com/GithSoft/portctl/security/advisories/new).
+Include the affected version, operating system, expected behavior and a minimal
+example using disposable data. Remove credentials, private URLs and local
+registry contents from logs before sharing them.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 2.x     | :white_check_mark: |
-| < 2.0   | :x:                |
+Please keep vulnerability details out of public issues and pull requests
+until the maintainers have investigated and coordinated a fix.
 
----
+## Supported versions
 
-## Reporting a Vulnerability
-
-We take the security of `portctl` seriously. If you discover a security vulnerability, please do **NOT** open a public issue.
-
-Instead, please report the vulnerability privately by:
-- Opening a private security advisory on GitHub: [https://github.com/GithSoft/portctl/security/advisories/new](https://github.com/GithSoft/portctl/security/advisories/new)
-- Or emailing the maintainer directly at: **tackelua@gmail.com**
-
-We will acknowledge receipt within 48 hours and work on a fix promptly.
+Security fixes target the latest stable 2.x release. Upgrade older builds
+before attempting to reproduce an issue in an isolated environment.

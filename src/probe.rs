@@ -58,7 +58,7 @@ impl SocketProbe {
         }
         if let Some(ref pid) = self.pid {
             let trimmed = pid.trim();
-            if !trimmed.is_empty() && trimmed != "?" {
+            if is_valid_pid(trimmed) {
                 return vec![trimmed.to_string()];
             }
         }
@@ -66,7 +66,9 @@ impl SocketProbe {
     }
 
     pub fn has_ambiguous_owners(&self) -> bool {
-        self.unique_pids().len() > 1
+        let unique = self.unique_pids();
+        unique.len() > 1
+            || (!unique.is_empty() && self.listeners.iter().any(|l| !is_valid_pid(l.pid.trim())))
     }
 }
 
@@ -74,7 +76,7 @@ fn collect_unique_pids(listeners: &[Listener]) -> Vec<String> {
     let mut pids = Vec::new();
     for listener in listeners {
         let trimmed = listener.pid.trim();
-        if !trimmed.is_empty() && trimmed != "?" && !pids.iter().any(|p| p == trimmed) {
+        if is_valid_pid(trimmed) && !pids.iter().any(|p| p == trimmed) {
             pids.push(trimmed.to_string());
         }
     }
@@ -122,6 +124,15 @@ impl std::fmt::Display for WaitError {
 
 impl std::error::Error for WaitError {}
 
+fn remaining_before(deadline: Option<Instant>) -> Option<Duration> {
+    match deadline {
+        Some(dl) => dl
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero()),
+        None => Some(Duration::MAX),
+    }
+}
+
 pub fn wait_for_port(
     port: u16,
     mode: &str,
@@ -136,24 +147,40 @@ pub fn wait_for_port(
 
     let start = Instant::now();
     let timeout = Duration::from_secs(timeout_secs);
+    let deadline = start.checked_add(timeout);
     let interval = Duration::from_millis(interval_ms.max(10));
     let addrs: [SocketAddr; 2] = [
         SocketAddr::from(([127, 0, 0, 1], port)),
         SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
     ];
 
+    let make_timeout_err = || WaitError::Timeout {
+        port,
+        timeout_secs,
+        elapsed_ms: start.elapsed().as_millis(),
+    };
+
     loop {
+        if remaining_before(deadline).is_none() {
+            return Err(make_timeout_err());
+        }
+
         for addr in addrs {
+            let Some(remaining) = remaining_before(deadline) else {
+                return Err(make_timeout_err());
+            };
+            let connect_timeout = remaining.min(Duration::from_millis(200));
+
             if mode_lower == "http" {
-                if let Ok(mut stream) =
-                    TcpStream::connect_timeout(&addr, Duration::from_millis(200))
-                {
-                    stream
-                        .set_read_timeout(Some(Duration::from_millis(500)))
-                        .ok();
-                    stream
-                        .set_write_timeout(Some(Duration::from_millis(500)))
-                        .ok();
+                if let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_timeout) {
+                    let Some(write_rem) = remaining_before(deadline) else {
+                        return Err(make_timeout_err());
+                    };
+                    let write_timeout = write_rem.min(Duration::from_millis(500));
+                    if stream.set_write_timeout(Some(write_timeout)).is_err() {
+                        continue;
+                    }
+
                     let clean_path = if path.starts_with('/') {
                         path.to_string()
                     } else {
@@ -169,6 +196,14 @@ pub fn wait_for_port(
                         clean_path, host
                     );
                     if stream.write_all(req.as_bytes()).is_ok() {
+                        let Some(read_rem) = remaining_before(deadline) else {
+                            return Err(make_timeout_err());
+                        };
+                        let read_timeout = read_rem.min(Duration::from_millis(500));
+                        if stream.set_read_timeout(Some(read_timeout)).is_err() {
+                            continue;
+                        }
+
                         let mut buf = [0u8; 256];
                         if let Ok(n) = stream.read(&mut buf) {
                             let response = String::from_utf8_lossy(&buf[..n]);
@@ -178,35 +213,47 @@ pub fn wait_for_port(
                                 || response.starts_with("HTTP/1.0 3")
                                 || response.starts_with("HTTP/1.1 3")
                             {
+                                let elapsed = start.elapsed();
+                                if elapsed >= timeout {
+                                    return Err(WaitError::Timeout {
+                                        port,
+                                        timeout_secs,
+                                        elapsed_ms: elapsed.as_millis(),
+                                    });
+                                }
                                 return Ok(WaitResult {
                                     port,
                                     mode: "http".to_string(),
                                     ready: true,
-                                    elapsed_ms: start.elapsed().as_millis(),
+                                    elapsed_ms: elapsed.as_millis(),
                                 });
                             }
                         }
                     }
                 }
-            } else if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            } else if TcpStream::connect_timeout(&addr, connect_timeout).is_ok() {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(WaitError::Timeout {
+                        port,
+                        timeout_secs,
+                        elapsed_ms: elapsed.as_millis(),
+                    });
+                }
                 return Ok(WaitResult {
                     port,
                     mode: "tcp".to_string(),
                     ready: true,
-                    elapsed_ms: start.elapsed().as_millis(),
+                    elapsed_ms: elapsed.as_millis(),
                 });
             }
         }
 
-        if start.elapsed() >= timeout {
-            return Err(WaitError::Timeout {
-                port,
-                timeout_secs,
-                elapsed_ms: start.elapsed().as_millis(),
-            });
-        }
+        let Some(remaining) = remaining_before(deadline) else {
+            return Err(make_timeout_err());
+        };
 
-        std::thread::sleep(interval);
+        std::thread::sleep(interval.min(remaining));
     }
 }
 
@@ -344,13 +391,9 @@ fn parse_lsof_fields(stdout: &str, filter_port: Option<u16>) -> Vec<Listener> {
         let fd_type = cur_fd_type.take();
         let tcp_state = cur_tcp_state.take();
 
-        let (Some(pid), Some(raw_addr)) = (cur_pid, raw_addr) else {
+        let Some(raw_addr) = raw_addr else {
             return;
         };
-
-        if !is_valid_pid(pid) {
-            return;
-        }
 
         if let Some(ref st) = tcp_state {
             if !st.eq_ignore_ascii_case("LISTEN") {
@@ -368,6 +411,11 @@ fn parse_lsof_fields(stdout: &str, filter_port: Option<u16>) -> Vec<Listener> {
             }
         }
 
+        let pid = match cur_pid.as_deref().map(str::trim) {
+            Some(p) if is_valid_pid(p) => p.to_string(),
+            _ => "?".to_string(),
+        };
+
         let user = cur_login
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -377,7 +425,7 @@ fn parse_lsof_fields(stdout: &str, filter_port: Option<u16>) -> Vec<Listener> {
 
         if seen.insert((pid.clone(), address.clone())) {
             listeners.push(Listener {
-                pid: pid.clone(),
+                pid,
                 command: cur_cmd.to_string(),
                 user,
                 address,
@@ -414,7 +462,7 @@ fn parse_lsof_fields(stdout: &str, filter_port: Option<u16>) -> Vec<Listener> {
                 cur_pid = if is_valid_pid(trimmed) {
                     Some(trimmed.to_string())
                 } else {
-                    None
+                    Some("?".to_string())
                 };
                 cur_cmd.clear();
                 cur_login = None;
@@ -530,15 +578,31 @@ fn parse_lsof_tabular(stdout: &str, filter_port: Option<u16>) -> Vec<Listener> {
             }
         }
 
-        // Locate PID column (first numeric token after command, allowing spaces in command)
-        let pid_idx = (1..parts.len().saturating_sub(2)).find(|&i| is_valid_pid(parts[i]));
-        let Some(pid_idx) = pid_idx else {
-            continue;
+        // Locate PID column (first numeric token after command, allowing spaces in command).
+        // If no valid numeric PID is present, retain the listener with pid "?" so
+        // mixed valid+unknown ownership never collapses to a single valid PID.
+        let (command, pid, user) = if let Some(pid_idx) =
+            (1..parts.len().saturating_sub(2)).find(|&i| is_valid_pid(parts[i]))
+        {
+            (
+                unescape_lsof_field(&parts[..pid_idx].join(" ")),
+                parts[pid_idx].to_string(),
+                parts[pid_idx + 1].to_string(),
+            )
+        } else {
+            let unknown_idx =
+                (1..parts.len().saturating_sub(2)).find(|&i| parts[i] == "?" || parts[i] == "-");
+            let command = match unknown_idx {
+                Some(idx) => unescape_lsof_field(&parts[..idx].join(" ")),
+                None => unescape_lsof_field(parts[0]),
+            };
+            let user = unknown_idx
+                .and_then(|idx| parts.get(idx + 1))
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            (command, "?".to_string(), user)
         };
-
-        let command = unescape_lsof_field(&parts[..pid_idx].join(" "));
-        let pid = parts[pid_idx].to_string();
-        let user = parts[pid_idx + 1].to_string();
 
         if seen.insert((pid.clone(), address.clone())) {
             listeners.push(Listener {
@@ -783,6 +847,22 @@ fn can_connect_loopback(port: u16) -> bool {
         .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(50)).is_ok())
 }
 
+pub fn parse_lsof_output(
+    success: bool,
+    stdout: &str,
+    filter_port: Option<u16>,
+) -> Option<Vec<Listener>> {
+    if !success {
+        return None;
+    }
+
+    if stdout.trim().is_empty() {
+        return Some(Vec::new());
+    }
+
+    Some(parse_lsof_listeners(stdout, filter_port))
+}
+
 fn query_lsof_port(port: u16) -> Option<Vec<Listener>> {
     let output = Command::new("lsof")
         .args([
@@ -796,11 +876,7 @@ fn query_lsof_port(port: u16) -> Option<Vec<Listener>> {
         .ok()?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.trim().is_empty() {
-        return Some(Vec::new());
-    }
-
-    Some(parse_lsof_listeners(&stdout, Some(port)))
+    parse_lsof_output(output.status.success(), &stdout, Some(port))
 }
 
 pub fn probe_port(port: u16) -> SocketProbe {
@@ -852,12 +928,14 @@ pub fn probe_port_range(start_port: u16, end_port: u16) -> BTreeMap<u16, SocketP
         ])
         .output()
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let grouped = parse_lsof_listeners_by_port(&stdout, start_port, end_port);
-        for (port, listeners) in grouped {
-            results.insert(port, SocketProbe::from_listeners(true, listeners));
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let grouped = parse_lsof_listeners_by_port(&stdout, start_port, end_port);
+            for (port, listeners) in grouped {
+                results.insert(port, SocketProbe::from_listeners(true, listeners));
+            }
+            return results;
         }
-        return results;
     }
 
     // Fallback when lsof is unavailable: fast bind-only probe across the range

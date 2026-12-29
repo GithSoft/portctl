@@ -73,7 +73,7 @@ See [listener safety](/guides/process-hunter/) before using `portctl kill <targe
 | `portctl completion zsh` | Print a completion script |
 
 A registry rename does not edit project metadata. An automatic lookup can
-still use the old package name. Removing a mapping leaves processes running.
+still use the old package name. Removing a mapping leaves processes running. Unexpose a registered tunnel before deleting its mapping.
 
 ## Optional public access
 

@@ -90,7 +90,7 @@ try {
 
     # Add to persistent User PATH
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $paths = ($userPath -split ';') | Where-Object { $_ }
+    $paths = @(($userPath -split ';') | Where-Object { $_ })
     if ($paths -notcontains $installDir) {
         $newUserPath = ($paths + $installDir) -join ';'
         [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")

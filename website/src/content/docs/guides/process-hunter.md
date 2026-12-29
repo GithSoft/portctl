@@ -30,5 +30,5 @@ in scripts. It bypasses safeguards for sensitive targets.
 ## Remove a mapping
 
 Builds after v2.1.0 support `portctl delete api`. This removes a registration.
-It does not stop a server or clean up a public route. Remove any
+It does not stop a server or clean up a public route. You must remove any
 [Cloudflare ingress](/guides/cloudflare-tunnel/) before deleting the mapping.

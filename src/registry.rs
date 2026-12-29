@@ -189,9 +189,17 @@ fn build_canonical_from_legacy(
     Ok(Some(canonical))
 }
 
+fn active_tunnel(tunnel: &Option<String>) -> Option<&str> {
+    tunnel
+        .as_deref()
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+}
+
 pub struct PortRegistry {
     pub registry_dir: PathBuf,
     pub config_dir: PathBuf,
+    bootstrap_error: Option<String>,
 }
 
 impl Default for PortRegistry {
@@ -205,24 +213,74 @@ impl PortRegistry {
         let config_dir = get_portctl_config_dir();
         let registry_dir = get_registry_dir();
 
-        let registry = PortRegistry {
+        let mut registry = PortRegistry {
             registry_dir,
             config_dir,
+            bootstrap_error: None,
         };
         registry.ensure_dirs();
-        registry.migrate_legacy_home_ports_if_safe();
-        registry.bootstrap_if_empty();
+        if let Err(e) = registry.migrate_legacy_home_ports_if_safe() {
+            registry.bootstrap_error = Some(e);
+        } else if let Err(e) = registry.bootstrap_if_empty() {
+            registry.bootstrap_error = Some(e);
+        }
         registry
     }
 
     pub fn with_dirs(registry_dir: PathBuf, config_dir: PathBuf) -> Self {
-        let registry = PortRegistry {
+        let mut registry = PortRegistry {
             registry_dir,
             config_dir,
+            bootstrap_error: None,
         };
         registry.ensure_dirs();
-        registry.bootstrap_if_empty();
+        if let Err(e) = registry.bootstrap_if_empty() {
+            registry.bootstrap_error = Some(e);
+        }
         registry
+    }
+
+    pub fn bootstrap_error(&self) -> Option<&str> {
+        self.bootstrap_error.as_deref()
+    }
+
+    fn check_bootstrap_error(&self) -> Result<(), String> {
+        if let Some(err) = &self.bootstrap_error {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    /// Validates a legacy `ports.json` file when it is the sole registry state.
+    /// Directories at that path are ignored here so non-writing reads still work while
+    /// writes/syncs fail when persisting `ports.json`.
+    fn inspect_legacy_ports_file(legacy_file: &Path) -> Result<Option<CanonicalAppsFile>, String> {
+        match fs::symlink_metadata(legacy_file) {
+            Ok(meta) if meta.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect legacy ports file {:?}: {}",
+                    legacy_file, e
+                ));
+            }
+        }
+
+        match read_existing_json::<LegacyPortsFile>(legacy_file)? {
+            Some(legacy) => build_canonical_from_legacy(&legacy)
+                .map_err(|e| format!("Invalid legacy ports file {:?}: {}", legacy_file, e)),
+            None => Ok(None),
+        }
+    }
+
+    fn ensure_bootstrap_valid_unlocked(&self) -> Result<(), String> {
+        self.check_bootstrap_error()?;
+        if self.is_registry_empty_unlocked()? {
+            let legacy_file = self.config_dir.join("ports.json");
+            let _ = Self::inspect_legacy_ports_file(&legacy_file)?;
+        }
+        Ok(())
     }
 
     pub fn ensure_dirs(&self) {
@@ -247,7 +305,11 @@ impl PortRegistry {
     where
         F: FnOnce() -> Result<R, String>,
     {
-        self.with_write_lock_timeout(Duration::from_millis(10_000), f)
+        self.check_bootstrap_error()?;
+        self.with_write_lock_timeout(Duration::from_millis(10_000), || {
+            self.ensure_bootstrap_valid_unlocked()?;
+            f()
+        })
     }
 
     fn with_write_lock_timeout<F, R>(&self, timeout: Duration, f: F) -> Result<R, String>
@@ -345,32 +407,48 @@ impl PortRegistry {
         Ok(true)
     }
 
-    fn migrate_legacy_home_ports_if_safe(&self) {
+    fn migrate_legacy_home_ports_if_safe(&self) -> Result<(), String> {
         // Never import from the user's real ~/port-manager/ports.json when custom/isolated dirs are configured.
         if env::var_os("PORTCTL_CONFIG_DIR").is_some()
             || env::var_os("PORTCTL_REGISTRY_DIR").is_some()
             || env::var_os("XDG_CONFIG_HOME").is_some()
         {
-            return;
+            return Ok(());
         }
 
         let home = match dirs::home_dir() {
             Some(h) => h,
-            None => return,
+            None => return Ok(()),
         };
         let legacy_path = home.join("port-manager/ports.json");
         match fs::symlink_metadata(&legacy_path) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
             Ok(_) => {}
-            Err(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect legacy ports file {:?}: {}",
+                    legacy_path, e
+                ));
+            }
         }
 
         let config_ports = self.config_dir.join("ports.json");
         match fs::symlink_metadata(&config_ports) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return,
+            _ => return Ok(()),
         }
 
-        let _ = self.with_write_lock(|| {
+        for filename in ["canonical-apps.json", "fixed-services.json"] {
+            let path = self.registry_dir.join(filename);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to inspect registry file {:?}: {}", path, e)),
+            }
+        }
+
+        self.with_write_lock_timeout(Duration::from_millis(10_000), || {
             match fs::symlink_metadata(&config_ports) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 _ => return Ok(()),
@@ -380,53 +458,65 @@ impl PortRegistry {
             }
 
             if let Some(legacy) = read_existing_json::<LegacyPortsFile>(&legacy_path)? {
-                if build_canonical_from_legacy(&legacy)?.is_some() {
+                if build_canonical_from_legacy(&legacy)
+                    .map_err(|e| format!("Invalid legacy ports file {:?}: {}", legacy_path, e))?
+                    .is_some()
+                {
                     atomic_write_json(&config_ports, &legacy)?;
                 }
             }
 
             Ok(())
-        });
+        })
     }
 
-    fn bootstrap_if_empty(&self) {
-        // Fast path: skip locking when no legacy ports.json exists or primary registry files already exist.
+    fn bootstrap_if_empty(&self) -> Result<(), String> {
+        // Fast path: skip locking when no legacy ports.json exists (or it is a directory)
+        // or primary registry files already exist.
         let legacy_file = self.config_dir.join("ports.json");
         match fs::symlink_metadata(&legacy_file) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
             Ok(_) => {}
-            Err(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect legacy ports file {:?}: {}",
+                    legacy_file, e
+                ));
+            }
         }
 
         for filename in ["canonical-apps.json", "fixed-services.json"] {
             let path = self.registry_dir.join(filename);
             match fs::symlink_metadata(&path) {
+                Ok(_) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return,
+                Err(e) => return Err(format!("Failed to inspect registry file {:?}: {}", path, e)),
             }
         }
 
-        let _ = self.with_write_lock(|| {
+        self.with_write_lock_timeout(Duration::from_millis(10_000), || {
             // Re-check under the exclusive lock so concurrent startups or non-empty registries cannot be clobbered.
             if !self.is_registry_empty_unlocked()? {
                 return Ok(());
             }
 
-            if let Some(legacy) = read_existing_json::<LegacyPortsFile>(&legacy_file)? {
-                if let Some(canonical) = build_canonical_from_legacy(&legacy)? {
-                    self.write_canonical_apps_unlocked(&canonical)?;
-                }
+            if let Some(canonical) = Self::inspect_legacy_ports_file(&legacy_file)? {
+                self.write_canonical_apps_unlocked(&canonical)?;
             }
 
             Ok(())
-        });
+        })
     }
 
     pub fn try_load_fixed_services(&self) -> Result<FixedServicesFile, String> {
+        self.ensure_bootstrap_valid_unlocked()?;
         let path = self.registry_dir.join("fixed-services.json");
         Ok(read_existing_json(&path)?.unwrap_or_default())
     }
 
     pub fn try_load_canonical_apps(&self) -> Result<CanonicalAppsFile, String> {
+        self.ensure_bootstrap_valid_unlocked()?;
         let path = self.registry_dir.join("canonical-apps.json");
         Ok(read_existing_json(&path)?.unwrap_or_default())
     }
@@ -435,6 +525,7 @@ impl PortRegistry {
         &self,
         node_id: &str,
     ) -> Result<MachineAllocationFile, String> {
+        self.ensure_bootstrap_valid_unlocked()?;
         let path = self
             .registry_dir
             .join("machines")
@@ -448,6 +539,7 @@ impl PortRegistry {
     }
 
     pub fn try_load_all_machines(&self) -> Result<HashMap<String, MachineAllocationFile>, String> {
+        self.ensure_bootstrap_valid_unlocked()?;
         let mut result = HashMap::new();
         let machines_dir = self.registry_dir.join("machines");
 
@@ -495,6 +587,7 @@ impl PortRegistry {
     }
 
     pub fn try_get_all_merged(&self) -> Result<Vec<MergedPortItem>, String> {
+        self.ensure_bootstrap_valid_unlocked()?;
         let fixed = self.try_load_fixed_services()?;
         let canonical = self.try_load_canonical_apps()?;
         let machines = self.try_load_all_machines()?;
@@ -525,6 +618,7 @@ impl PortRegistry {
         &self,
         data: &FixedServicesFile,
     ) -> Result<(), String> {
+        self.check_bootstrap_error()?;
         let path = self.registry_dir.join("fixed-services.json");
         atomic_write_json(&path, data)
     }
@@ -533,6 +627,7 @@ impl PortRegistry {
         &self,
         data: &CanonicalAppsFile,
     ) -> Result<(), String> {
+        self.check_bootstrap_error()?;
         let path = self.registry_dir.join("canonical-apps.json");
         atomic_write_json(&path, data)
     }
@@ -541,6 +636,7 @@ impl PortRegistry {
         &self,
         merged: &[MergedPortItem],
     ) -> Result<(), String> {
+        self.check_bootstrap_error()?;
         let legacy = LegacyPortsFile {
             version: "2.0.0".to_string(),
             last_updated: Some(chrono_iso_now()),
@@ -717,6 +813,35 @@ impl PortRegistry {
             let mut canonical = self.try_load_canonical_apps()?;
             let mut machines = self.try_load_all_machines()?;
 
+            let mut machine_ids: Vec<String> = machines.keys().cloned().collect();
+            machine_ids.sort();
+
+            let associated_tunnel = canonical
+                .apps
+                .get(app_name)
+                .and_then(|app| active_tunnel(&app.tunnel))
+                .or_else(|| {
+                    fixed
+                        .services
+                        .get(app_name)
+                        .and_then(|svc| active_tunnel(&svc.tunnel))
+                })
+                .or_else(|| {
+                    machine_ids.iter().find_map(|m_id| {
+                        machines
+                            .get(m_id)
+                            .and_then(|m| m.allocated.get(app_name))
+                            .and_then(|item| active_tunnel(&item.tunnel))
+                    })
+                });
+
+            if let Some(domain) = associated_tunnel {
+                return Err(format!(
+                    "Cannot delete '{}': associated with tunnel '{}'. Run 'portctl unexpose {}' first.",
+                    app_name, domain, app_name
+                ));
+            }
+
             let mut removed_item = None;
             let mut canonical_changed = false;
 
@@ -736,8 +861,6 @@ impl PortRegistry {
 
             // 2. Remove from machine allocations
             let mut modified_machines: Vec<String> = Vec::new();
-            let mut machine_ids: Vec<String> = machines.keys().cloned().collect();
-            machine_ids.sort();
             for m_id in machine_ids {
                 if let Some(m) = machines.get_mut(&m_id) {
                     if let Some(item) = m.allocated.remove(app_name) {

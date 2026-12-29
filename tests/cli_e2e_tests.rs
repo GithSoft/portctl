@@ -140,24 +140,34 @@ fn test_cli_doctor_json_and_fix() {
 }
 
 #[test]
-fn test_cli_kill_idle_and_guardrail() {
+fn test_cli_kill_help_and_guardrail() {
     let tmp = tempdir().unwrap();
     let config_dir = tmp.path().join("config");
     let registry_dir = tmp.path().join("registry");
+    let home_dir = tmp.path().join("home");
+    let xdg_dir = tmp.path().join("xdg");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&xdg_dir).unwrap();
 
-    // 1. Idle port kill test
-    let mut kill_idle_cmd = Command::cargo_bin("portctl").unwrap();
-    kill_idle_cmd
+    // 1. Kill CLI smoke test via --help (never invoke live kill on a numeric port)
+    let mut kill_help_cmd = Command::cargo_bin("portctl").unwrap();
+    kill_help_cmd
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
-        .args(["kill", "59123"])
+        .args(["kill", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("already idle"));
+        .stdout(predicate::str::contains("Usage:"))
+        .stdout(predicate::str::contains("<TARGET>"))
+        .stdout(predicate::str::contains("--force"));
 
-    // 2. Sensitive port blocked by guardrail
+    // 2. Sensitive port blocked by guardrail (protected port 22)
     let mut kill_sens_cmd = Command::cargo_bin("portctl").unwrap();
     kill_sens_cmd
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["kill", "22"])
@@ -198,26 +208,42 @@ fn test_cli_unexpose_unregistered() {
 #[test]
 fn test_cli_wait_command() {
     use std::net::TcpListener;
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let registry_dir = tmp.path().join("registry");
+    let home_dir = tmp.path().join("home");
+    let xdg_dir = tmp.path().join("xdg");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&xdg_dir).unwrap();
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
 
     // 1. Success test
     let mut cmd = Command::cargo_bin("portctl").unwrap();
-    cmd.args([
-        "wait",
-        &port.to_string(),
-        "--timeout",
-        "3",
-        "--interval",
-        "50",
-    ])
-    .assert()
-    .success()
-    .stdout(predicate::str::contains("is ready"));
+    cmd.env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args([
+            "wait",
+            &port.to_string(),
+            "--timeout",
+            "3",
+            "--interval",
+            "50",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
 
     // 2. JSON success test
     let mut json_cmd = Command::cargo_bin("portctl").unwrap();
     json_cmd
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["wait", &port.to_string(), "--json", "--timeout", "3"])
         .assert()
         .success()
@@ -229,6 +255,10 @@ fn test_cli_wait_command() {
     // 3. Timeout test on unbound port
     let mut timeout_cmd = Command::cargo_bin("portctl").unwrap();
     timeout_cmd
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["wait", "59877", "--timeout", "1", "--interval", "50"])
         .assert()
         .failure();

@@ -189,14 +189,57 @@ fn test_doctor_diagnostics_clean() {
 
 #[test]
 fn test_killer_idle_port() {
+    use portctl::killer::{
+        kill_target_with_control, ProcessControl, ProcessIdentity, SignalOutcome, TerminationSignal,
+    };
+    use portctl::probe::SocketProbe;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    struct IdleProcessControl {
+        probed_port: Cell<Option<u16>>,
+        signal_count: Cell<usize>,
+    }
+
+    impl ProcessControl for IdleProcessControl {
+        fn probe_port(&self, port: u16) -> SocketProbe {
+            self.probed_port.set(Some(port));
+            SocketProbe::from_listeners(false, Vec::new())
+        }
+
+        fn inspect_process(&self, _pid: i32) -> Option<ProcessIdentity> {
+            panic!("inspect_process must not be called for an idle port")
+        }
+
+        fn is_process_accessible(&self, _pid: i32) -> SignalOutcome {
+            panic!("is_process_accessible must not be called for an idle port")
+        }
+
+        fn send_signal(&self, _pid: i32, _signal: TerminationSignal) -> SignalOutcome {
+            self.signal_count.set(self.signal_count.get() + 1);
+            panic!("send_signal must not be called for an idle port")
+        }
+
+        fn sleep(&self, _duration: Duration) {}
+    }
+
     let tmp = tempdir().unwrap();
     let registry_dir = tmp.path().join("registry");
     let config_dir = tmp.path().join("config");
 
     let registry = PortRegistry::with_dirs(registry_dir, config_dir);
-    let res = portctl::killer::kill_target(&registry, "59124", false).unwrap();
+    let control = IdleProcessControl {
+        probed_port: Cell::new(None),
+        signal_count: Cell::new(0),
+    };
+    let res = kill_target_with_control(&registry, "59124", false, &control).unwrap();
+    assert_eq!(control.probed_port.get(), Some(59124));
+    assert_eq!(control.signal_count.get(), 0);
+    assert_eq!(res.port, 59124);
+    assert!(res.pid.is_none());
     assert!(res.socket_released);
     assert_eq!(res.signal_sent, "NONE");
+    assert!(res.message.contains("already idle"));
 }
 
 #[test]
@@ -271,7 +314,23 @@ fn test_rename_and_delete_app() {
     let collision_err = registry.rename_app("wordradar", "wordradar").unwrap_err();
     assert!(collision_err.contains("identical"));
 
-    // 3. Delete app
+    // 3. Delete app while tunnel is still associated must fail closed
+    let tunnel_err = registry.delete_app("wordradar").unwrap_err();
+    assert!(
+        tunnel_err.contains("words.example.com") && tunnel_err.contains("unexpose"),
+        "expected tunnel delete rejection error, got: {}",
+        tunnel_err
+    );
+    assert!(registry.find_by_name("wordradar").is_some());
+
+    // 4. Clear tunnel (unexpose) and then delete succeeds
+    registry
+        .update_canonical_apps(|canonical| {
+            canonical.apps.get_mut("wordradar").unwrap().tunnel = None;
+            Ok(())
+        })
+        .unwrap();
+
     let deleted = registry.delete_app("wordradar").unwrap().unwrap();
     assert_eq!(deleted.name, "wordradar");
     assert_eq!(deleted.port, 4001);
@@ -417,7 +476,7 @@ fn test_allocator_parallel_cli_unique_and_retained() {
     fs::create_dir_all(&work_dir).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_portctl");
-    let distinct_count = 12usize;
+    let distinct_count = 20usize;
 
     // Part A: parallel CLI processes assigning distinct names
     let mut children = Vec::with_capacity(distinct_count);
@@ -512,6 +571,61 @@ fn test_allocator_parallel_cli_unique_and_retained() {
             "expected CLI output to contain port {}, got: {}",
             shared_port,
             out
+        );
+    }
+
+    // Part C: parallel CLI processes with distinct config roots sharing one registry
+    let shared_registry_dir = tmp.path().join("shared-registry");
+    let distinct_config_count = 20usize;
+    let mut distinct_cfg_children = Vec::with_capacity(distinct_config_count);
+    for i in 0..distinct_config_count {
+        let app = format!("cli-distinct-cfg-{:02}", i);
+        let worker_config_dir = tmp.path().join(format!("config-root-{:02}", i));
+        let child = Command::new(bin)
+            .current_dir(&work_dir)
+            .env("PORTCTL_CONFIG_DIR", &worker_config_dir)
+            .env("PORTCTL_REGISTRY_DIR", &shared_registry_dir)
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &fake_xdg)
+            .args(["assign", &app])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        distinct_cfg_children.push((app, child));
+    }
+
+    for (app, child) in distinct_cfg_children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "CLI distinct-config assign failed for {}: stdout={}, stderr={}",
+            app,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let shared_registry = PortRegistry::with_dirs(
+        shared_registry_dir.clone(),
+        tmp.path().join("config-observer"),
+    );
+    let shared_persisted = shared_registry.try_load_canonical_apps().unwrap();
+    assert_eq!(shared_persisted.apps.len(), distinct_config_count);
+
+    let mut shared_unique_ports = HashSet::new();
+    for i in 0..distinct_config_count {
+        let app = format!("cli-distinct-cfg-{:02}", i);
+        let port = shared_persisted
+            .apps
+            .get(&app)
+            .unwrap_or_else(|| panic!("missing persisted distinct-config app {}", app))
+            .port;
+        assert!(
+            shared_unique_ports.insert(port),
+            "duplicate port {} for {}",
+            port,
+            app
         );
     }
 }
@@ -988,20 +1102,70 @@ fn test_prevent_unsafe_bootstrap_and_allow_safe_bootstrap() {
         );
     }
 
-    // Case D: invalid legacy ports.json (duplicate ports or port 0) must NOT bootstrap
+    // Case D: invalid legacy ports.json (duplicate port 4470 across two apps) must fail closed,
+    // propagate to all strict accesses and writes, and preserve bytes
     {
         let tmp = tempdir().unwrap();
         let registry_dir = tmp.path().join("registry");
         let config_dir = tmp.path().join("config");
         fs::create_dir_all(&config_dir).unwrap();
-        fs::write(
-            config_dir.join("ports.json"),
-            r#"{"version":"1.0.0","ports":[{"name":"a","port":4470,"github":"","tunnel":null},{"name":"b","port":4470,"github":"","tunnel":null}]}"#,
-        )
-        .unwrap();
+        let ports_path = config_dir.join("ports.json");
+        let raw_duplicate = br#"{"version":"1.0.0","ports":[{"name":"a","port":4470,"github":"","tunnel":null},{"name":"b","port":4470,"github":"","tunnel":null}]}"#;
+        fs::write(&ports_path, raw_duplicate).unwrap();
 
-        let _reg = PortRegistry::with_dirs(registry_dir.clone(), config_dir);
+        let reg = PortRegistry::with_dirs(registry_dir.clone(), config_dir);
         assert!(!registry_dir.join("canonical-apps.json").exists());
+        assert!(reg
+            .bootstrap_error()
+            .unwrap_or_default()
+            .contains("Duplicate legacy port 4470"));
+
+        // All strict reads must fail closed
+        assert!(reg.try_get_all_merged().is_err());
+        assert!(reg.try_load_canonical_apps().is_err());
+        assert!(reg.try_load_fixed_services().is_err());
+        assert!(reg.try_load_machine_allocations("node-1").is_err());
+        assert!(reg.try_load_all_machines().is_err());
+
+        // All writes and sync must fail closed without creating registry files or overwriting ports.json
+        let allocator = PortAllocator::new(&reg);
+        assert!(allocator
+            .allocate(
+                "new-app",
+                Some(4471),
+                Some("global"),
+                None,
+                None,
+                Some("Local Only"),
+            )
+            .is_err());
+        assert!(reg
+            .save_canonical_apps(&CanonicalAppsFile::default())
+            .is_err());
+        assert!(reg
+            .save_fixed_services(&FixedServicesFile::default())
+            .is_err());
+        assert!(reg.update_canonical_apps(|_| Ok(())).is_err());
+        assert!(reg
+            .save_machine_allocation(
+                "node-1",
+                "m-app",
+                MachineAllocationItem {
+                    port: 4472,
+                    tunnel: None,
+                    repo: None,
+                    description: None,
+                    updated_at: None,
+                },
+            )
+            .is_err());
+        assert!(reg.delete_app("a").is_err());
+        assert!(reg.rename_app("a", "c").is_err());
+        assert!(reg.sync_ports_json().is_err());
+
+        assert!(!registry_dir.join("canonical-apps.json").exists());
+        assert!(!registry_dir.join("fixed-services.json").exists());
+        assert_eq!(fs::read(&ports_path).unwrap(), raw_duplicate);
     }
 
     // Case E: isolated CLI dirs must NEVER pull ~/port-manager/ports.json from HOME
@@ -1053,5 +1217,425 @@ fn test_prevent_unsafe_bootstrap_and_allow_safe_bootstrap() {
         assert!(registry_dir.join("canonical-apps.json").exists());
         let loaded = reg.try_load_canonical_apps().unwrap();
         assert_eq!(loaded.apps.get("legacy-valid").map(|a| a.port), Some(4480));
+    }
+}
+
+#[test]
+fn test_cli_sole_legacy_ports_json_malformed_and_duplicate_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_portctl");
+
+    let run_isolated = |tmp: &std::path::Path, args: &[&str]| {
+        let config_dir = tmp.join("config");
+        let registry_dir = tmp.join("registry");
+        let fake_home = tmp.join("home");
+        let fake_xdg = tmp.join("xdg");
+        let work_dir = tmp.join("work");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&fake_xdg).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        Command::new(bin)
+            .current_dir(&work_dir)
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &fake_xdg)
+            .env("PORTCTL_CONFIG_DIR", &config_dir)
+            .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+            .env("PORTCTL_TUNNEL_CONFIG", tmp.join("cloudflared.yml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Subcase A: malformed legacy config/ports.json as sole state must fail closed and preserve bytes
+    {
+        let tmp = tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let registry_dir = tmp.path().join("registry");
+        fs::create_dir_all(&config_dir).unwrap();
+        let ports_path = config_dir.join("ports.json");
+        let raw_malformed = b"{\"version\":\"1.0.0\",\"ports\":[malformed-legacy-bytes";
+        fs::write(&ports_path, raw_malformed).unwrap();
+
+        // Library strict accesses & writes must all fail closed
+        let reg = PortRegistry::with_dirs(registry_dir.clone(), config_dir.clone());
+        assert!(reg.try_get_all_merged().is_err());
+        assert!(reg.try_load_canonical_apps().is_err());
+        assert!(reg.try_load_fixed_services().is_err());
+        assert!(reg.try_load_machine_allocations("node-1").is_err());
+        assert!(reg.try_load_all_machines().is_err());
+        assert!(PortAllocator::new(&reg)
+            .allocate(
+                "blocked-app",
+                Some(4475),
+                Some("global"),
+                None,
+                None,
+                Some("Local Only"),
+            )
+            .is_err());
+        assert!(reg.sync_ports_json().is_err());
+        assert!(!registry_dir.join("canonical-apps.json").exists());
+        assert_eq!(fs::read(&ports_path).unwrap(), raw_malformed);
+
+        // CLI list --json, assign (fixed & dynamic), sync, and get must all fail closed
+        let list_out = run_isolated(tmp.path(), &["list", "--json"]);
+        assert!(!list_out.status.success());
+        let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout)
+            .expect("list --json error output must be valid JSON");
+        assert_eq!(list_json["status"], "error");
+
+        let assign_json_out =
+            run_isolated(tmp.path(), &["assign", "new-app", "-f", "4476", "--json"]);
+        assert!(!assign_json_out.status.success());
+        let assign_json: serde_json::Value = serde_json::from_slice(&assign_json_out.stdout)
+            .expect("assign --json error output must be valid JSON");
+        assert_eq!(assign_json["status"], "error");
+
+        let assign_out = run_isolated(tmp.path(), &["assign", "new-dynamic-app"]);
+        assert!(!assign_out.status.success());
+
+        let sync_out = run_isolated(tmp.path(), &["sync"]);
+        assert!(!sync_out.status.success());
+
+        assert!(!registry_dir.join("canonical-apps.json").exists());
+        assert!(!registry_dir.join("fixed-services.json").exists());
+        assert_eq!(fs::read(&ports_path).unwrap(), raw_malformed);
+    }
+
+    // Subcase B: duplicate legacy config/ports.json (two apps on port 4470) as sole state
+    {
+        let tmp = tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let registry_dir = tmp.path().join("registry");
+        fs::create_dir_all(&config_dir).unwrap();
+        let ports_path = config_dir.join("ports.json");
+        let raw_duplicate = br#"{"version":"1.0.0","ports":[{"name":"a","port":4470,"github":"","tunnel":null},{"name":"b","port":4470,"github":"","tunnel":null}]}"#;
+        fs::write(&ports_path, raw_duplicate).unwrap();
+
+        let list_out = run_isolated(tmp.path(), &["list", "--json"]);
+        assert!(!list_out.status.success());
+        let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout)
+            .expect("list --json error output must be valid JSON");
+        assert_eq!(list_json["status"], "error");
+        assert!(list_json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("4470"));
+
+        let assign_out = run_isolated(tmp.path(), &["assign", "new-app", "-f", "4471"]);
+        assert!(!assign_out.status.success());
+        assert!(String::from_utf8_lossy(&assign_out.stderr).contains("4470"));
+
+        let assign_dyn_out = run_isolated(tmp.path(), &["assign", "new-dynamic-app"]);
+        assert!(!assign_dyn_out.status.success());
+
+        let sync_out = run_isolated(tmp.path(), &["sync"]);
+        assert!(!sync_out.status.success());
+        assert!(String::from_utf8_lossy(&sync_out.stderr).contains("4470"));
+
+        assert!(!registry_dir.join("canonical-apps.json").exists());
+        assert!(!registry_dir.join("fixed-services.json").exists());
+        assert_eq!(fs::read(&ports_path).unwrap(), raw_duplicate);
+    }
+
+    // Subcase C (control): corrupt config/ports.json when registry_dir ALREADY has canonical state
+    // is NOT sole state, so sync regenerates ports.json from authoritative registry state
+    {
+        let tmp = tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let registry_dir = tmp.path().join("registry");
+        let reg = PortRegistry::with_dirs(registry_dir.clone(), config_dir.clone());
+        let mut apps = CanonicalAppsFile::default();
+        apps.apps.insert(
+            "authoritative-app".to_string(),
+            CanonicalAppItem {
+                port: 4481,
+                tunnel: None,
+                repo: Some("Local Only".to_string()),
+                description: None,
+            },
+        );
+        reg.save_canonical_apps(&apps).unwrap();
+
+        let ports_path = config_dir.join("ports.json");
+        fs::write(&ports_path, b"{corrupt-derived-mirror").unwrap();
+
+        let sync_out = run_isolated(tmp.path(), &["sync"]);
+        assert!(
+            sync_out.status.success(),
+            "sync should regenerate derived ports.json when canonical registry exists: stderr={}",
+            String::from_utf8_lossy(&sync_out.stderr)
+        );
+        let regenerated: LegacyPortsFile =
+            serde_json::from_str(&fs::read_to_string(&ports_path).unwrap()).unwrap();
+        assert_eq!(regenerated.ports.len(), 1);
+        assert_eq!(regenerated.ports[0].name, "authoritative-app");
+        assert_eq!(regenerated.ports[0].port, 4481);
+    }
+
+    // Subcase D (control): valid sole legacy config/ports.json bootstraps and works via CLI
+    {
+        let tmp = tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let registry_dir = tmp.path().join("registry");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join("ports.json"),
+            r#"{"version":"1.0.0","ports":[{"name":"legacy-ok","port":4482,"github":"Local Only","tunnel":null}]}"#,
+        )
+        .unwrap();
+
+        let list_out = run_isolated(tmp.path(), &["list", "--json"]);
+        assert!(
+            list_out.status.success(),
+            "valid legacy ports.json must bootstrap cleanly: stderr={}",
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&list_out.stdout);
+        assert!(stdout.contains("legacy-ok"));
+        assert!(registry_dir.join("canonical-apps.json").exists());
+    }
+}
+
+#[test]
+fn test_delete_rejects_tunnel_associated_entries_until_unexposed() {
+    let bin = env!("CARGO_BIN_EXE_portctl");
+
+    let run_isolated = |tmp: &std::path::Path, args: &[&str]| {
+        let config_dir = tmp.join("config");
+        let registry_dir = tmp.join("registry");
+        let fake_home = tmp.join("home");
+        let fake_xdg = tmp.join("xdg");
+        let work_dir = tmp.join("work");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&fake_xdg).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        Command::new(bin)
+            .current_dir(&work_dir)
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &fake_xdg)
+            .env("PORTCTL_CONFIG_DIR", &config_dir)
+            .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+            .env("PORTCTL_TUNNEL_CONFIG", tmp.join("cloudflared.yml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Canonical entry with tunnel: rejected via library and CLI (text + JSON), succeeds once unexposed
+    {
+        let tmp = tempdir().unwrap();
+        let registry_dir = tmp.path().join("registry");
+        let config_dir = tmp.path().join("config");
+        let reg = PortRegistry::with_dirs(registry_dir.clone(), config_dir.clone());
+        let mut apps = CanonicalAppsFile::default();
+        apps.apps.insert(
+            "exposed-app".to_string(),
+            CanonicalAppItem {
+                port: 4490,
+                tunnel: Some("exposed.example.com".to_string()),
+                repo: Some("Local Only".to_string()),
+                description: None,
+            },
+        );
+        reg.save_canonical_apps(&apps).unwrap();
+
+        let canonical_before = fs::read(registry_dir.join("canonical-apps.json")).unwrap();
+        let ports_before = fs::read(config_dir.join("ports.json")).unwrap();
+
+        // CLI text mode fails closed
+        let text_out = run_isolated(tmp.path(), &["delete", "exposed-app"]);
+        assert!(!text_out.status.success());
+        let text_stderr = String::from_utf8_lossy(&text_out.stderr);
+        assert!(
+            text_stderr.contains("exposed.example.com") && text_stderr.contains("unexpose"),
+            "unexpected stderr: {}",
+            text_stderr
+        );
+
+        // CLI JSON mode fails closed with clean JSON error
+        let json_out = run_isolated(tmp.path(), &["delete", "exposed-app", "--json"]);
+        assert!(!json_out.status.success());
+        let json_val: serde_json::Value = serde_json::from_slice(&json_out.stdout)
+            .expect("delete --json error must be valid JSON");
+        assert_eq!(json_val["status"], "error");
+        let err_msg = json_val["error"].as_str().unwrap_or_default();
+        assert!(
+            err_msg.contains("exposed.example.com") && err_msg.contains("unexpose"),
+            "unexpected JSON error: {}",
+            err_msg
+        );
+
+        // Files remain untouched byte-for-byte
+        assert_eq!(
+            fs::read(registry_dir.join("canonical-apps.json")).unwrap(),
+            canonical_before
+        );
+        assert_eq!(
+            fs::read(config_dir.join("ports.json")).unwrap(),
+            ports_before
+        );
+
+        // Simulate unexpose (clear tunnel metadata) -> CLI delete now succeeds
+        reg.update_canonical_apps(|canonical| {
+            canonical.apps.get_mut("exposed-app").unwrap().tunnel = None;
+            Ok(())
+        })
+        .unwrap();
+
+        let del_ok = run_isolated(tmp.path(), &["delete", "exposed-app", "--json"]);
+        assert!(
+            del_ok.status.success(),
+            "delete should succeed once tunnel is cleared: stderr={}",
+            String::from_utf8_lossy(&del_ok.stderr)
+        );
+        let ok_json: serde_json::Value = serde_json::from_slice(&del_ok.stdout).unwrap();
+        assert_eq!(ok_json["status"], "success");
+        assert_eq!(ok_json["action"], "delete");
+        assert_eq!(ok_json["app_name"], "exposed-app");
+        assert_eq!(ok_json["released_port"], 4490);
+
+        let get_after = run_isolated(tmp.path(), &["get", "exposed-app"]);
+        assert!(!get_after.status.success());
+    }
+
+    // 2. Machine allocation with tunnel: rejected via library and CLI until unexposed
+    {
+        let tmp = tempdir().unwrap();
+        let registry_dir = tmp.path().join("registry");
+        let config_dir = tmp.path().join("config");
+        let reg = PortRegistry::with_dirs(registry_dir.clone(), config_dir.clone());
+        reg.save_machine_allocation(
+            "node-a",
+            "machine-exposed",
+            MachineAllocationItem {
+                port: 4491,
+                tunnel: Some("node.example.com".to_string()),
+                repo: Some("Local Only".to_string()),
+                description: None,
+                updated_at: None,
+            },
+        )
+        .unwrap();
+
+        let machine_path = registry_dir.join("machines").join("node-a.json");
+        let machine_before = fs::read(&machine_path).unwrap();
+        let ports_before = fs::read(config_dir.join("ports.json")).unwrap();
+
+        let err = reg.delete_app("machine-exposed").unwrap_err();
+        assert!(err.contains("node.example.com") && err.contains("unexpose"));
+
+        let cli_err = run_isolated(tmp.path(), &["delete", "machine-exposed", "--json"]);
+        assert!(!cli_err.status.success());
+        let err_json: serde_json::Value = serde_json::from_slice(&cli_err.stdout).unwrap();
+        assert_eq!(err_json["status"], "error");
+        assert!(err_json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("node.example.com"));
+
+        assert_eq!(fs::read(&machine_path).unwrap(), machine_before);
+        assert_eq!(
+            fs::read(config_dir.join("ports.json")).unwrap(),
+            ports_before
+        );
+
+        // Clear tunnel -> delete succeeds
+        reg.save_machine_allocation(
+            "node-a",
+            "machine-exposed",
+            MachineAllocationItem {
+                port: 4491,
+                tunnel: None,
+                repo: Some("Local Only".to_string()),
+                description: None,
+                updated_at: None,
+            },
+        )
+        .unwrap();
+
+        let cli_ok = run_isolated(tmp.path(), &["delete", "machine-exposed"]);
+        assert!(cli_ok.status.success());
+        assert!(reg.find_by_name("machine-exposed").is_none());
+    }
+
+    // 3. Fixed service with tunnel & mixed canonical+machine entry: atomic fail closed
+    {
+        let tmp = tempdir().unwrap();
+        let registry_dir = tmp.path().join("registry");
+        let config_dir = tmp.path().join("config");
+        let reg = PortRegistry::with_dirs(registry_dir.clone(), config_dir.clone());
+
+        let mut fixed = FixedServicesFile::default();
+        fixed.services.insert(
+            "fixed-exposed".to_string(),
+            FixedServiceItem {
+                port: 4492,
+                scope: Some("machine-local".to_string()),
+                category: None,
+                description: None,
+                tunnel: Some("fixed.example.com".to_string()),
+            },
+        );
+        reg.save_fixed_services(&fixed).unwrap();
+
+        let fixed_before = fs::read(registry_dir.join("fixed-services.json")).unwrap();
+        let fixed_err = reg.delete_app("fixed-exposed").unwrap_err();
+        assert!(fixed_err.contains("fixed.example.com") && fixed_err.contains("unexpose"));
+        assert_eq!(
+            fs::read(registry_dir.join("fixed-services.json")).unwrap(),
+            fixed_before
+        );
+
+        // Mixed: canonical has tunnel=None, machine has tunnel=Some(...) under the same app name
+        let mut apps = CanonicalAppsFile::default();
+        apps.apps.insert(
+            "mixed-app".to_string(),
+            CanonicalAppItem {
+                port: 4493,
+                tunnel: None,
+                repo: Some("Local Only".to_string()),
+                description: None,
+            },
+        );
+        reg.save_canonical_apps(&apps).unwrap();
+        reg.save_machine_allocation(
+            "node-b",
+            "mixed-app",
+            MachineAllocationItem {
+                port: 4493,
+                tunnel: Some("mixed.example.com".to_string()),
+                repo: Some("Local Only".to_string()),
+                description: None,
+                updated_at: None,
+            },
+        )
+        .unwrap();
+
+        let canonical_before = fs::read(registry_dir.join("canonical-apps.json")).unwrap();
+        let machine_before = fs::read(registry_dir.join("machines").join("node-b.json")).unwrap();
+        let mixed_err = reg.delete_app("mixed-app").unwrap_err();
+        assert!(mixed_err.contains("mixed.example.com") && mixed_err.contains("unexpose"));
+        // Canonical entry must NOT have been partially removed
+        assert_eq!(
+            fs::read(registry_dir.join("canonical-apps.json")).unwrap(),
+            canonical_before
+        );
+        assert_eq!(
+            fs::read(registry_dir.join("machines").join("node-b.json")).unwrap(),
+            machine_before
+        );
+    }
+
+    // 4. Control: unexposed app without tunnel deletes cleanly via CLI
+    {
+        let tmp = tempdir().unwrap();
+        let assign_out = run_isolated(tmp.path(), &["assign", "plain-app", "-f", "4494"]);
+        assert!(assign_out.status.success());
+
+        let del_out = run_isolated(tmp.path(), &["delete", "plain-app"]);
+        assert!(del_out.status.success());
+
+        let get_out = run_isolated(tmp.path(), &["get", "plain-app"]);
+        assert!(!get_out.status.success());
     }
 }

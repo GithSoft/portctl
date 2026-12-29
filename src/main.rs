@@ -753,13 +753,6 @@ fn main() {
                         item.name.cyan(),
                         item.port.to_string().yellow()
                     );
-                    if let Some(t) = item.tunnel {
-                        println!(
-                            "   {} Associated tunnel domain was: {}. Run 'portctl unexpose' if cloudflared config needs cleanup.",
-                            "ℹ️".blue(),
-                            t.blue()
-                        );
-                    }
                 }
             }
             Ok(None) => {
@@ -961,15 +954,37 @@ fn main() {
                 }
                 Err(e) => {
                     if json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": "timeout",
-                                "port": port,
-                                "mode": mode,
-                                "error": e.to_string()
-                            })
-                        );
+                        match &e {
+                            portctl::probe::WaitError::Timeout {
+                                port: err_port,
+                                timeout_secs,
+                                elapsed_ms,
+                            } => {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "status": "timeout",
+                                        "port": err_port,
+                                        "mode": mode,
+                                        "ready": false,
+                                        "timeout_secs": timeout_secs,
+                                        "elapsed_ms": elapsed_ms,
+                                        "error": e.to_string()
+                                    })
+                                );
+                            }
+                            portctl::probe::WaitError::InvalidMode(_) => {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "status": "error",
+                                        "port": port,
+                                        "mode": mode,
+                                        "error": e.to_string()
+                                    })
+                                );
+                            }
+                        }
                     } else {
                         eprintln!("{} {}", "✗".red().bold(), e);
                     }

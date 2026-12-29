@@ -58,9 +58,9 @@ representative at an online or offline event.
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-**tackelua@gmail.com**.
+Report abusive, harassing or otherwise unacceptable behavior privately through
+[GitHub's abuse reporting process](https://github.com/contact/report-abuse).
+For incidents involving project maintainers, you may also contact GitHub Support.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

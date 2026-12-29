@@ -4,8 +4,8 @@ use portctl::killer::{
     kill_target_with_control, ProcessControl, ProcessIdentity, SignalOutcome, TerminationSignal,
 };
 use portctl::probe::{
-    extract_port_from_address, parse_lsof_listeners, parse_lsof_listeners_by_port, probe_port,
-    probe_port_range, wait_for_port, Listener, SocketProbe,
+    extract_port_from_address, parse_lsof_listeners, parse_lsof_listeners_by_port,
+    parse_lsof_output, probe_port, probe_port_range, wait_for_port, Listener, SocketProbe,
 };
 use portctl::registry::{CanonicalAppItem, CanonicalAppsFile, PortRegistry};
 use std::cell::RefCell;
@@ -991,4 +991,202 @@ fn test_probe_port_range_allocation_scan_is_performant() {
         "Batched allocation range scan took too long: {:?}",
         elapsed
     );
+}
+
+// ============================================================================
+// 5. Partial lsof error rejection & unknown PID retention regressions
+// ============================================================================
+
+#[test]
+fn test_parse_lsof_output_rejects_nonzero_exit_with_partial_stdout() {
+    let partial_stdout = "\
+p4242
+cnode
+Lalice
+f20
+n127.0.0.1:4100
+TST=LISTEN
+";
+    assert_eq!(
+        parse_lsof_output(false, partial_stdout, Some(4100)),
+        None,
+        "non-zero lsof exit status must reject partial stdout for ownership"
+    );
+
+    let accepted = parse_lsof_output(true, partial_stdout, Some(4100))
+        .expect("zero exit status should parse stdout");
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].pid, "4242");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_check_rejects_nonzero_lsof_partial_stdout_for_ownership() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral loopback");
+    let port = listener.local_addr().unwrap().port();
+
+    let tmp = tempdir().expect("create tempdir");
+    let fake_bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_lsof = fake_bin.join("lsof");
+    std::fs::write(
+        &fake_lsof,
+        format!(
+            "#!/bin/sh\nprintf 'p99999\\ncfakeproc\\nLalice\\nf20\\nn127.0.0.1:{}\\nTST=LISTEN\\n'\nexit 1\n",
+            port
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_lsof, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out = assert_cmd::Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PATH", &fake_bin)
+        .env("PORTCTL_CONFIG_DIR", tmp.path().join("config"))
+        .env("PORTCTL_REGISTRY_DIR", tmp.path().join("registry"))
+        .args(["check", &port.to_string(), "--json"])
+        .output()
+        .expect("run portctl check");
+
+    drop(listener);
+
+    assert!(out.status.success());
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON from portctl check");
+    assert_eq!(json["port"], port);
+    assert_eq!(json["is_listening"], true);
+    assert!(
+        json["pid"].is_null(),
+        "nonzero lsof partial stdout must not attribute ownership: {}",
+        json
+    );
+    assert!(
+        json["listeners"].as_array().unwrap().is_empty(),
+        "nonzero lsof partial stdout must yield empty listeners: {}",
+        json
+    );
+}
+
+#[test]
+fn test_parse_lsof_fields_retains_unknown_pid_records_alongside_valid_pid() {
+    // Mixed valid PID + unknown ('?'), empty, invalid, and missing-p listener records
+    let fixture = "\
+f10
+n127.0.0.1:4100
+TST=LISTEN
+p4242
+cnode
+Lalice
+f20
+n127.0.0.1:4100
+TST=LISTEN
+p?
+crootproc
+Lroot
+f21
+n[::1]:4100
+TST=LISTEN
+p
+cemptyproc
+f22
+tIPv4
+n*:4100
+TST=LISTEN
+p-7
+cbadproc
+f23
+tIPv6
+n*:4100
+TST=LISTEN
+";
+    let listeners = parse_lsof_listeners(fixture, Some(4100));
+    assert_eq!(
+        listeners.len(),
+        5,
+        "all unknown PID records must be retained alongside valid PID: {:?}",
+        listeners
+    );
+    assert!(listeners
+        .iter()
+        .any(|l| l.pid == "4242" && l.address == "127.0.0.1:4100"));
+    assert_eq!(listeners.iter().filter(|l| l.pid == "?").count(), 4);
+
+    let probe = SocketProbe::from_listeners(true, listeners);
+    assert!(probe.is_listening);
+    assert_eq!(probe.pid, None);
+    assert_eq!(probe.command, None);
+    assert_eq!(probe.user, None);
+    assert!(probe.has_ambiguous_owners());
+}
+
+#[test]
+fn test_parse_lsof_tabular_retains_unknown_pid_records_alongside_valid_pid() {
+    let fixture = "\
+COMMAND   PID   USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
+node     1001   alice  21u  IPv4 0x1111      0t0  TCP 127.0.0.1:4400 (LISTEN)
+unknown     ?   root    7u  IPv6 0x2222      0t0  TCP [::1]:4400 (LISTEN)
+";
+    let listeners = parse_lsof_listeners(fixture, Some(4400));
+    assert_eq!(listeners.len(), 2);
+    assert_eq!(listeners[0].pid, "1001");
+    assert_eq!(listeners[1].pid, "?");
+    assert_eq!(listeners[1].address, "[::1]:4400");
+
+    let probe = SocketProbe::from_listeners(true, listeners);
+    assert!(probe.is_listening);
+    assert_eq!(probe.pid, None);
+    assert!(probe.has_ambiguous_owners());
+}
+
+#[test]
+fn test_killer_refuses_mixed_valid_and_unknown_lsof_owners_even_with_force() {
+    let (_tmp, registry) = temp_registry();
+
+    // Parse raw lsof -F output mixing a valid owner with an unknown-PID owner on the same port
+    let lsof_stdout = "\
+p4242
+cnode
+Lalice
+f20
+n127.0.0.1:4100
+TST=LISTEN
+p?
+cprivproc
+Lroot
+f21
+n[::1]:4100
+TST=LISTEN
+";
+    let listeners = parse_lsof_output(true, lsof_stdout, Some(4100))
+        .expect("valid lsof exit should parse listeners");
+    let mixed_probe = SocketProbe::from_listeners(true, listeners);
+    assert_eq!(mixed_probe.pid, None);
+    assert_eq!(mixed_probe.listeners.len(), 2);
+
+    let valid_id = make_identity(4242, "node", "alice", 1_700_000_000);
+
+    // Without --force: must refuse and send zero signals
+    let control_normal = MockProcessControl::new(mixed_probe.clone(), Some(valid_id.clone()));
+    let err_normal = kill_target_with_control(&registry, "4100", false, &control_normal)
+        .expect_err("mixed valid+unknown ownership must be refused");
+    assert!(err_normal.contains("unknown or invalid PID"));
+    assert!(control_normal.signals().is_empty());
+
+    // With --force: must STILL refuse and send zero signals
+    let control_force = MockProcessControl::new(mixed_probe, Some(valid_id.clone()));
+    let err_force = kill_target_with_control(&registry, "4100", true, &control_force)
+        .expect_err("mixed valid+unknown ownership must be refused even with --force");
+    assert!(err_force.contains("unknown or invalid PID"));
+    assert!(control_force.signals().is_empty());
+
+    // Nonzero lsof fallback (unknown owner, empty listeners) must also refuse even with --force
+    assert_eq!(parse_lsof_output(false, lsof_stdout, Some(4100)), None);
+    let fallback_probe = SocketProbe::from_listeners(true, Vec::new());
+    let control_fallback = MockProcessControl::new(fallback_probe, Some(valid_id));
+    let err_fallback = kill_target_with_control(&registry, "4100", true, &control_fallback)
+        .expect_err("nonzero lsof fallback probe must be refused even with --force");
+    assert!(err_fallback.contains("could not be determined"));
+    assert!(control_fallback.signals().is_empty());
 }
