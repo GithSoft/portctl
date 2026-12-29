@@ -1,5 +1,5 @@
 /**
- * Cloudflare Pages Edge Middleware for portctl.githsoft.com
+ * Cloudflare Pages Edge Middleware for portctl.pages.dev
  * Handles dual-mode content negotiation:
  * - curl / wget / httpie -> 302 redirect to /install.sh
  * - PowerShell on root -> 302 redirect to /install.ps1

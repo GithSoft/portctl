@@ -1,61 +1,38 @@
 ---
-title: AI Coding Agents & MCP
-description: Integrate portctl stdio JSON-RPC server with Claude Code, Cursor, Antigravity, and OpenClaw.
+title: Scripting and agents
+description: Use the CLI from shell scripts, CI jobs and coding agents.
 ---
 
-Modern AI coding agents (Claude Code, Cursor, Antigravity, OpenClaw) frequently launch development servers, background workers, and mock databases in sub-processes. Without deterministic port management, agents collide on default ports (`3000`, `8080`) or leave orphaned listening sockets behind.
+Use the same CLI from a terminal or an agent with shell access. There is
+no built-in MCP server. Check `portctl <command> --help` for supported flags.
 
-`portctl` includes native support for the **Model Context Protocol (MCP)** via stdio JSON-RPC.
+## Get one port
 
-## Claude Desktop Configuration
-
-Add `portctl` to your Claude Desktop configuration (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS or `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
-
-```json
-{
-  "mcpServers": {
-    "portctl": {
-      "command": "portctl",
-      "args": ["mcp"]
-    }
-  }
-}
+```sh
+set -e
+portctl assign api >&2
+port=$(portctl get api)
+printf 'http://127.0.0.1:%s\n' "$port"
 ```
 
-## Cursor IDE Configuration
+Plain `get` prints the port number and fails for an unknown name.
+Use `portctl list --json` to read the full registry or `portctl doctor --json`
+for diagnostics. Treat the registry as local project data and avoid posting
+its contents to public logs.
 
-Add to `.cursor/mcp.json` in your workspace root:
+## Wait before running tests
 
-```json
-{
-  "mcpServers": {
-    "portctl": {
-      "command": "portctl",
-      "args": ["mcp"]
-    }
-  }
-}
+In v2.2.0, start the server separately and run the following
+from the project directory.
+
+```sh
+portctl wait -m http --path /health -t 20 --json && npm test
 ```
 
----
+A TCP connection only confirms that a socket accepted a connection.
+HTTP mode requires a 2xx or 3xx response. A redirect to a login page
+also qualifies, so choose a dedicated readiness endpoint.
 
-## MCP Tools Exposed
-
-When running in MCP mode (`portctl mcp`), the agent gains access to the following structured tools:
-
-1. **`portctl_list`**: Inspect all registered services and active listening sockets.
-2. **`portctl_get`**: Retrieve the assigned port for the current workspace directory or project name.
-3. **`portctl_check`**: Real-time socket binding verification and PID diagnostic.
-4. **`portctl_kill`**: Gracefully terminate zombie processes occupying required ports.
-5. **`portctl_expose`**: Wire a public Cloudflare Tunnel ingress route for interactive user testing.
-6. **`portctl_doctor`**: Audit lockfiles, dangling rules, and permissions with automatic repair.
-
-## Machine-Readable Output
-
-All `portctl` CLI commands support `--json` for direct parsing by scripts and agent pipelines:
-
-```bash
-portctl list --json
-portctl doctor --json
-portctl check 3000 --json
-```
+Give parallel checkouts distinct names and pass their ports explicitly.
+See [project names](/reference/architecture/). Keep process termination
+and public exposure out of unattended setup scripts.

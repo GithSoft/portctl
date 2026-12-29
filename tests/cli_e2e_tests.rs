@@ -8,7 +8,10 @@ fn test_cli_version_flag() {
     cmd.arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("portctl 2.1.0"));
+        .stdout(predicate::str::contains(concat!(
+            "portctl ",
+            env!("CARGO_PKG_VERSION")
+        )));
 }
 
 #[test]
@@ -17,7 +20,7 @@ fn test_cli_help_flag() {
     cmd.arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Port Manager"))
+        .stdout(predicate::str::contains(env!("CARGO_PKG_DESCRIPTION")))
         .stdout(predicate::str::contains("Commands:"));
 }
 
@@ -277,4 +280,310 @@ fn test_cli_rename_and_delete() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Removed application 'modern-svc'"));
+}
+
+#[test]
+fn test_cli_assign_and_get_json_clean_stdout() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let registry_dir = tmp.path().join("registry");
+
+    let assign_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["assign", "my-json-svc", "-f", "4678", "--json"])
+        .output()
+        .unwrap();
+    assert!(assign_out.status.success());
+    let assign_json: serde_json::Value = serde_json::from_slice(&assign_out.stdout)
+        .expect("assign --json stdout must be valid JSON");
+    assert_eq!(assign_json["status"], "success");
+    assert_eq!(assign_json["name"], "my-json-svc");
+    assert_eq!(assign_json["port"], 4678);
+    assert_eq!(assign_json["is_new"], true);
+
+    let get_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["get", "my-json-svc", "--json"])
+        .output()
+        .unwrap();
+    assert!(get_out.status.success());
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&get_out.stdout).expect("get --json stdout must be valid JSON");
+    assert_eq!(get_json["name"], "my-json-svc");
+    assert_eq!(get_json["port"], 4678);
+
+    let missing_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["get", "missing-json-svc", "--json"])
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_out.stdout)
+        .expect("get --json error stdout must be valid JSON");
+    assert_eq!(missing_json["status"], "error");
+    assert!(missing_json["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("missing-json-svc"));
+}
+
+#[test]
+fn test_cli_check_json_idle_and_listening() {
+    use std::net::TcpListener;
+
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let registry_dir = tmp.path().join("registry");
+
+    let idle_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["check", "59998", "--json"])
+        .output()
+        .unwrap();
+    assert!(idle_out.status.success());
+    let idle_json: serde_json::Value =
+        serde_json::from_slice(&idle_out.stdout).expect("check --json stdout must be valid JSON");
+    assert_eq!(idle_json["port"], 59998);
+    assert_eq!(idle_json["registered"], false);
+    assert_eq!(idle_json["is_listening"], false);
+    assert!(idle_json["listeners"].is_array());
+    assert!(idle_json["listeners"].as_array().unwrap().is_empty());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let listening_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["check", &port.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(listening_out.status.success());
+    let listening_json: serde_json::Value = serde_json::from_slice(&listening_out.stdout)
+        .expect("check --json listening stdout must be valid JSON");
+    assert_eq!(listening_json["port"], port);
+    assert_eq!(listening_json["is_listening"], true);
+    assert!(listening_json["listeners"].is_array());
+
+    let human_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["check", &port.to_string()])
+        .output()
+        .unwrap();
+    assert!(human_out.status.success());
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_stdout.contains("LISTENING"));
+    assert!(human_stdout.contains("Process:"));
+
+    drop(listener);
+
+    let missing_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["check", "nonexistent-app", "--json"])
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_out.stdout)
+        .expect("check --json error stdout must be valid JSON");
+    assert_eq!(missing_json["status"], "error");
+}
+
+#[test]
+fn test_cli_assign_domain_fails_closed_and_reports_partial_changes() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let registry_dir = tmp.path().join("registry");
+    let missing_tunnel_cfg = tmp.path().join("missing-cloudflared.yml");
+
+    // 1. Human mode fails closed and reports that port was allocated while tunnel failed
+    let mut cmd = Command::cargo_bin("portctl").unwrap();
+    cmd.env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .env("PORTCTL_TUNNEL_CONFIG", &missing_tunnel_cfg)
+        .args([
+            "assign",
+            "partial-app",
+            "-f",
+            "4680",
+            "-d",
+            "app.example.com",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Port 4680 was allocated"))
+        .stderr(predicate::str::contains("Cloudflare Tunnel"));
+
+    // Verify tunnel metadata was NOT falsely persisted on failure
+    let get_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["get", "partial-app", "--json"])
+        .output()
+        .unwrap();
+    assert!(get_out.status.success());
+    let get_json: serde_json::Value = serde_json::from_slice(&get_out.stdout).unwrap();
+    assert_eq!(get_json["port"], 4680);
+    assert!(get_json["tunnel"].is_null());
+
+    // 2. JSON mode fails closed with clean JSON stdout and partial_changes field
+    let json_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .env("PORTCTL_TUNNEL_CONFIG", &missing_tunnel_cfg)
+        .args([
+            "assign",
+            "partial-json-app",
+            "-f",
+            "4681",
+            "-d",
+            "app2.example.com",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!json_out.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&json_out.stdout)
+        .expect("assign -d --json error stdout must be clean JSON");
+    assert_eq!(err_json["status"], "error");
+    assert_eq!(err_json["port"], 4681);
+    assert!(err_json["tunnel"].is_null());
+    let partials = err_json["partial_changes"].as_array().unwrap();
+    assert!(!partials.is_empty());
+    assert!(partials[0].as_str().unwrap().contains("4681"));
+
+    // 3. Invalid domain fails before allocating any port
+    let bad_dom_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args([
+            "assign",
+            "bad-dom-app",
+            "-f",
+            "4682",
+            "-d",
+            "invalid domain",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_dom_out.status.success());
+    let bad_dom_json: serde_json::Value = serde_json::from_slice(&bad_dom_out.stdout).unwrap();
+    assert_eq!(bad_dom_json["status"], "error");
+    assert!(bad_dom_json["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("RFC 1123"));
+
+    Command::cargo_bin("portctl")
+        .unwrap()
+        .env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["get", "bad-dom-app"])
+        .assert()
+        .failure();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_expose_fails_closed_on_validation_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let registry_dir = tmp.path().join("registry");
+    let fake_bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+
+    // Fake cloudflared script that fails validation without touching any real services
+    let fake_cloudflared = fake_bin.join("cloudflared");
+    std::fs::write(
+        &fake_cloudflared,
+        "#!/bin/sh\necho 'mock validate failure' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_cloudflared, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let tunnel_cfg = tmp.path().join("cloudflared-config.yml");
+    let initial_yaml = "tunnel: test-tunnel\ningress:\n  - service: http_status:404\n";
+    std::fs::write(&tunnel_cfg, initial_yaml).unwrap();
+
+    Command::cargo_bin("portctl")
+        .unwrap()
+        .env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["assign", "expose-fail-app", "-f", "4690"])
+        .assert()
+        .success();
+
+    Command::cargo_bin("portctl")
+        .unwrap()
+        .env("HOME", tmp.path())
+        .env("PATH", &fake_bin)
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .env("PORTCTL_TUNNEL_CONFIG", &tunnel_cfg)
+        .args(["expose", "expose-fail-app", "-d", "fail.example.com"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Pre-flight ingress validation"))
+        .stderr(predicate::str::contains("mock validate failure"))
+        .stderr(predicate::str::contains("no changes were applied"));
+
+    assert_eq!(std::fs::read_to_string(&tunnel_cfg).unwrap(), initial_yaml);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_run_handles_normal_and_signal_exit() {
+    let tmp = tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let registry_dir = tmp.path().join("registry");
+    let project_dir = tmp.path().join("run-signal-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    // 1. Propagates normal non-zero exit code
+    let normal_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .current_dir(&project_dir)
+        .env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["run", "--", "/bin/sh", "-c", "exit 7"])
+        .output()
+        .unwrap();
+    assert_eq!(normal_out.status.code(), Some(7));
+
+    // 2. Propagates signal termination as 128 + signal (SIGTERM=15 -> 143)
+    let signal_out = Command::cargo_bin("portctl")
+        .unwrap()
+        .current_dir(&project_dir)
+        .env("HOME", tmp.path())
+        .env("PORTCTL_CONFIG_DIR", &config_dir)
+        .env("PORTCTL_REGISTRY_DIR", &registry_dir)
+        .args(["run", "--", "/bin/sh", "-c", "kill -TERM $$"])
+        .output()
+        .unwrap();
+    assert_eq!(signal_out.status.code(), Some(143));
 }

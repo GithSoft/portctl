@@ -1,77 +1,43 @@
 ---
-title: Quickstart
-description: Get up and running with portctl in under 2 minutes.
+title: Run your first server
+description: Start a loopback HTTP server and find its port from another terminal.
 ---
 
-`portctl` eliminates hardcoded port numbers, prevents `EADDRINUSE` collisions, and automates public HTTPS ingress for local microservices.
+Use a POSIX shell, Python 3 and [portctl](/getting-started/installation/).
+Run this example in an empty directory. Python serves files from that directory.
 
-## 1. Verify Installation
+## Start the server
 
-Check that `portctl` is present in your PATH:
-
-```bash
-portctl --version
-# Output: portctl 2.1.0
+```sh
+mkdir portctl-demo
+cd portctl-demo
+portctl run -- sh -c 'exec python3 -m http.server "$PORT" --bind 127.0.0.1'
 ```
 
-## 2. Inspect Current Port Registry
+The inner shell expands `$PORT` after portctl sets it. If your server reads the
+environment directly, use a command such as `portctl run -- npm start` instead.
 
-Run `portctl list` to inspect all assigned ports, their scopes, and real-time socket statuses:
+## Look up its address
 
-```bash
-portctl list
-```
+Open a second terminal in the same directory.
 
-## 3. Run Your Application
-
-Instead of hardcoding `PORT=3000` or wrestling with `.env` files, run your development server through `portctl run`:
-
-```bash
-# Node.js / Next.js / Vite
-portctl run -- npm run dev
-
-# Python / FastAPI
-portctl run -- uvicorn main:app --port $PORT
-
-# Go / Rust
-portctl run -- ./server
-```
-
-`portctl` automatically:
-1. Detects the project name from `package.json`, `Cargo.toml`, `pyproject.toml`, or the directory name.
-2. Allocates a unique, deterministic port from the managed registry.
-3. Injects the assigned port into the environment variable `$PORT`.
-4. Executes your command with child process inheritance.
-
-## 4. Query Assigned Port
-
-To view the assigned port for the current project:
-
-```bash
-# Current directory
+```sh
 portctl get
-
-# Or specify by project name
-portctl get my-frontend
+portctl check
+curl -I "http://127.0.0.1:$(portctl get)/"
 ```
 
-## 5. Expose Locally Running Server to the Internet
+Expect a port number, listener details when available and an HTTP 200 response.
+Press Ctrl-C in the first terminal and start the server again. The number should
+stay the same. If another process has taken it, inspect the owner before acting.
 
-When you need to test webhooks (Stripe, GitHub, Shopify) or test on a mobile device, expose your service with Cloudflare Tunnel:
+## Wait in a script
 
-```bash
-portctl expose my-app -d preview.example.com
+Builds after v2.1.0 include a readiness check. Run this while the server is up.
+
+```sh
+portctl wait -m http --path / -t 10 --json
 ```
 
-This single command:
-- Validates the domain name according to RFC 1123.
-- Checks socket security guardrails (blocking sensitive internal ports).
-- Adds a DNS route in Cloudflare.
-- Updates ingress rules in `~/.cloudflared/config.yml`.
-- Reloads the background `cloudflared` daemon.
-
-To revoke the tunnel route when finished:
-
-```bash
-portctl unexpose my-app
-```
+A successful result includes `"ready":true`. The default TCP mode only checks
+whether a connection succeeds. See the [CLI reference](/reference/cli-commands/).

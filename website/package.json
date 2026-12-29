@@ -3,7 +3,7 @@
   "type": "module",
   "version": "0.0.1",
   "scripts": {
-    "prebuild": "cp ../install.sh ./public/install.sh && cp ../install.ps1 ./public/install.ps1",
+    "prebuild": "cp ../install.sh ./public/install.sh && cp ../install.ps1 ./public/install.ps1 && node ./scripts/sync-docs.mjs",
     "dev": "astro dev",
     "start": "astro dev",
     "build": "astro build",

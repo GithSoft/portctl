@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::constants::{get_portctl_config_dir, get_registry_dir};
 
@@ -128,6 +130,65 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> Result<(), Stri
     Ok(())
 }
 
+fn read_existing_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to inspect registry file {:?}: {}", path, e)),
+    }
+
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read registry file {:?}: {}", path, e))?;
+
+    let parsed = serde_json::from_str::<T>(&content)
+        .map_err(|e| format!("Corrupt JSON in registry file {:?}: {}", path, e))?;
+
+    Ok(Some(parsed))
+}
+
+fn build_canonical_from_legacy(
+    legacy: &LegacyPortsFile,
+) -> Result<Option<CanonicalAppsFile>, String> {
+    if legacy.ports.is_empty() {
+        return Ok(None);
+    }
+
+    let mut canonical = CanonicalAppsFile::default();
+    let mut seen_ports = HashSet::new();
+
+    for p in &legacy.ports {
+        let trimmed = p.name.trim();
+        if trimmed.is_empty() || trimmed != p.name {
+            return Err(format!("Invalid legacy app name: {:?}", p.name));
+        }
+        if p.port == 0 {
+            return Err(format!("Invalid legacy port 0 for '{}'", p.name));
+        }
+        if canonical.apps.contains_key(&p.name) {
+            return Err(format!("Duplicate legacy app name '{}'", p.name));
+        }
+        if !seen_ports.insert(p.port) {
+            return Err(format!("Duplicate legacy port {}", p.port));
+        }
+
+        canonical.apps.insert(
+            p.name.clone(),
+            CanonicalAppItem {
+                port: p.port,
+                tunnel: p.tunnel.clone(),
+                repo: if p.github.trim().is_empty() {
+                    None
+                } else {
+                    Some(p.github.clone())
+                },
+                description: None,
+            },
+        );
+    }
+
+    Ok(Some(canonical))
+}
+
 pub struct PortRegistry {
     pub registry_dir: PathBuf,
     pub config_dir: PathBuf,
@@ -144,19 +205,14 @@ impl PortRegistry {
         let config_dir = get_portctl_config_dir();
         let registry_dir = get_registry_dir();
 
-        // One-time legacy migration to XDG if ~/.config/portctl/ports.json does not exist
-        let config_ports = config_dir.join("ports.json");
-        if !config_ports.exists() {
-            if let Some(home) = dirs::home_dir() {
-                let legacy_path = home.join("port-manager/ports.json");
-                if legacy_path.exists() {
-                    let _ = fs::create_dir_all(&config_dir);
-                    let _ = fs::copy(&legacy_path, &config_ports);
-                }
-            }
-        }
-
-        Self::with_dirs(registry_dir, config_dir)
+        let registry = PortRegistry {
+            registry_dir,
+            config_dir,
+        };
+        registry.ensure_dirs();
+        registry.migrate_legacy_home_ports_if_safe();
+        registry.bootstrap_if_empty();
+        registry
     }
 
     pub fn with_dirs(registry_dir: PathBuf, config_dir: PathBuf) -> Self {
@@ -179,21 +235,30 @@ impl PortRegistry {
         }
     }
 
-    /// Dedicated advisory lockfile for cross-process mutations.
+    /// Dedicated advisory lockfile in `registry_dir` for cross-process mutations,
+    /// ensuring separate config roots sharing a registry synchronize on the same lock.
     /// Never unlinked or renamed to preserve POSIX inode stability.
     pub fn get_lock_path(&self) -> PathBuf {
-        self.config_dir.join(".lock")
+        self.registry_dir.join(".lock")
     }
 
-    /// Execute a closure under exclusive advisory write lock with a 2000ms deadline.
+    /// Execute a closure under exclusive advisory write lock with a bounded deadline.
     pub fn with_write_lock<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce() -> Result<R, String>,
+    {
+        self.with_write_lock_timeout(Duration::from_millis(10_000), f)
+    }
+
+    fn with_write_lock_timeout<F, R>(&self, timeout: Duration, f: F) -> Result<R, String>
     where
         F: FnOnce() -> Result<R, String>,
     {
         let lock_path = self.get_lock_path();
         let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
         if !parent.exists() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create lock directory {:?}: {}", parent, e))?;
         }
 
         let file = fs::OpenOptions::new()
@@ -211,8 +276,8 @@ impl PortRegistry {
         }
 
         let mut lock = fd_lock::RwLock::new(file);
-        let start = std::time::Instant::now();
-        let timeout = std::time::Duration::from_millis(2000);
+        let start = Instant::now();
+        let mut poll_ms = 5u64;
 
         let _guard = loop {
             match lock.try_write() {
@@ -220,11 +285,13 @@ impl PortRegistry {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if start.elapsed() >= timeout {
                         return Err(format!(
-                            "Timeout acquiring exclusive registry write lock after 2000ms on {:?}",
+                            "Timeout acquiring exclusive registry write lock after {}ms on {:?}",
+                            timeout.as_millis(),
                             lock_path
                         ));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = (poll_ms * 2).min(25);
                 }
                 Err(e) => return Err(format!("Error acquiring lock on {:?}: {}", lock_path, e)),
             }
@@ -233,110 +300,371 @@ impl PortRegistry {
         f()
     }
 
-    fn bootstrap_if_empty(&self) {
-        let canonical_path = self.registry_dir.join("canonical-apps.json");
-        if canonical_path.exists() {
+    /// Returns Ok(true) only when no registry files exist anywhere in `registry_dir`.
+    /// Any existing file (even corrupt/unreadable) or unreadable directory returns Ok(false) or Err.
+    fn is_registry_empty_unlocked(&self) -> Result<bool, String> {
+        for filename in ["canonical-apps.json", "fixed-services.json"] {
+            let path = self.registry_dir.join(filename);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to inspect registry file {:?}: {}", path, e)),
+            }
+        }
+
+        let machines_dir = self.registry_dir.join("machines");
+        match fs::symlink_metadata(&machines_dir) {
+            Ok(_) => {
+                let entries = fs::read_dir(&machines_dir).map_err(|e| {
+                    format!(
+                        "Failed to read machines directory {:?}: {}",
+                        machines_dir, e
+                    )
+                })?;
+                for entry_res in entries {
+                    let entry = entry_res.map_err(|e| {
+                        format!(
+                            "Failed to read entry in machines directory {:?}: {}",
+                            machines_dir, e
+                        )
+                    })?;
+                    if entry.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                        return Ok(false);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect machines directory {:?}: {}",
+                    machines_dir, e
+                ))
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn migrate_legacy_home_ports_if_safe(&self) {
+        // Never import from the user's real ~/port-manager/ports.json when custom/isolated dirs are configured.
+        if env::var_os("PORTCTL_CONFIG_DIR").is_some()
+            || env::var_os("PORTCTL_REGISTRY_DIR").is_some()
+            || env::var_os("XDG_CONFIG_HOME").is_some()
+        {
             return;
         }
 
-        // Check if legacy ports.json exists in config_dir to bootstrap from
-        let legacy_file = self.config_dir.join("ports.json");
-        if legacy_file.exists() {
-            if let Ok(content) = fs::read_to_string(&legacy_file) {
-                if let Ok(legacy) = serde_json::from_str::<LegacyPortsFile>(&content) {
-                    let mut canonical = CanonicalAppsFile::default();
-                    for p in legacy.ports {
-                        canonical.apps.insert(
-                            p.name.clone(),
-                            CanonicalAppItem {
-                                port: p.port,
-                                tunnel: p.tunnel,
-                                repo: Some(p.github),
-                                description: None,
-                            },
-                        );
-                    }
-                    let _ = self.save_canonical_apps(&canonical);
+        let home = match dirs::home_dir() {
+            Some(h) => h,
+            None => return,
+        };
+        let legacy_path = home.join("port-manager/ports.json");
+        match fs::symlink_metadata(&legacy_path) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+
+        let config_ports = self.config_dir.join("ports.json");
+        match fs::symlink_metadata(&config_ports) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return,
+        }
+
+        let _ = self.with_write_lock(|| {
+            match fs::symlink_metadata(&config_ports) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Ok(()),
+            }
+            if !self.is_registry_empty_unlocked()? {
+                return Ok(());
+            }
+
+            if let Some(legacy) = read_existing_json::<LegacyPortsFile>(&legacy_path)? {
+                if build_canonical_from_legacy(&legacy)?.is_some() {
+                    atomic_write_json(&config_ports, &legacy)?;
                 }
             }
-        }
+
+            Ok(())
+        });
     }
 
-    pub fn load_fixed_services(&self) -> FixedServicesFile {
+    fn bootstrap_if_empty(&self) {
+        // Fast path: skip locking when no legacy ports.json exists or primary registry files already exist.
+        let legacy_file = self.config_dir.join("ports.json");
+        match fs::symlink_metadata(&legacy_file) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+
+        for filename in ["canonical-apps.json", "fixed-services.json"] {
+            let path = self.registry_dir.join(filename);
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return,
+            }
+        }
+
+        let _ = self.with_write_lock(|| {
+            // Re-check under the exclusive lock so concurrent startups or non-empty registries cannot be clobbered.
+            if !self.is_registry_empty_unlocked()? {
+                return Ok(());
+            }
+
+            if let Some(legacy) = read_existing_json::<LegacyPortsFile>(&legacy_file)? {
+                if let Some(canonical) = build_canonical_from_legacy(&legacy)? {
+                    self.write_canonical_apps_unlocked(&canonical)?;
+                }
+            }
+
+            Ok(())
+        });
+    }
+
+    pub fn try_load_fixed_services(&self) -> Result<FixedServicesFile, String> {
         let path = self.registry_dir.join("fixed-services.json");
-        if !path.exists() {
-            return FixedServicesFile::default();
-        }
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default()
+        Ok(read_existing_json(&path)?.unwrap_or_default())
     }
 
-    pub fn load_canonical_apps(&self) -> CanonicalAppsFile {
+    pub fn try_load_canonical_apps(&self) -> Result<CanonicalAppsFile, String> {
         let path = self.registry_dir.join("canonical-apps.json");
-        if !path.exists() {
-            return CanonicalAppsFile::default();
-        }
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default()
+        Ok(read_existing_json(&path)?.unwrap_or_default())
     }
 
-    pub fn load_machine_allocations(&self, node_id: &str) -> MachineAllocationFile {
+    pub fn try_load_machine_allocations(
+        &self,
+        node_id: &str,
+    ) -> Result<MachineAllocationFile, String> {
         let path = self
             .registry_dir
             .join("machines")
             .join(format!("{}.json", node_id));
-        if !path.exists() {
-            return MachineAllocationFile {
+        Ok(
+            read_existing_json(&path)?.unwrap_or_else(|| MachineAllocationFile {
                 node_id: node_id.to_string(),
                 allocated: HashMap::new(),
-            };
+            }),
+        )
+    }
+
+    pub fn try_load_all_machines(&self) -> Result<HashMap<String, MachineAllocationFile>, String> {
+        let mut result = HashMap::new();
+        let machines_dir = self.registry_dir.join("machines");
+
+        match fs::symlink_metadata(&machines_dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect machines registry directory {:?}: {}",
+                    machines_dir, e
+                ))
+            }
         }
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_else(|| MachineAllocationFile {
+
+        let entries = fs::read_dir(&machines_dir).map_err(|e| {
+            format!(
+                "Failed to read machines registry directory {:?}: {}",
+                machines_dir, e
+            )
+        })?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                format!(
+                    "Failed to read entry in machines registry directory {:?}: {}",
+                    machines_dir, e
+                )
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let content = fs::read_to_string(&path).map_err(|e| {
+                        format!("Failed to read machine registry file {:?}: {}", path, e)
+                    })?;
+                    let m =
+                        serde_json::from_str::<MachineAllocationFile>(&content).map_err(|e| {
+                            format!("Corrupt JSON in machine registry file {:?}: {}", path, e)
+                        })?;
+                    result.insert(file_stem.to_string(), m);
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    pub fn try_get_all_merged(&self) -> Result<Vec<MergedPortItem>, String> {
+        let fixed = self.try_load_fixed_services()?;
+        let canonical = self.try_load_canonical_apps()?;
+        let machines = self.try_load_all_machines()?;
+        Ok(Self::merge_state(&fixed, &canonical, &machines))
+    }
+
+    pub fn load_fixed_services(&self) -> FixedServicesFile {
+        self.try_load_fixed_services().unwrap_or_default()
+    }
+
+    pub fn load_canonical_apps(&self) -> CanonicalAppsFile {
+        self.try_load_canonical_apps().unwrap_or_default()
+    }
+
+    pub fn load_machine_allocations(&self, node_id: &str) -> MachineAllocationFile {
+        self.try_load_machine_allocations(node_id)
+            .unwrap_or_else(|_| MachineAllocationFile {
                 node_id: node_id.to_string(),
                 allocated: HashMap::new(),
             })
     }
 
     pub fn load_all_machines(&self) -> HashMap<String, MachineAllocationFile> {
-        let mut result = HashMap::new();
-        let machines_dir = self.registry_dir.join("machines");
-        if let Ok(entries) = fs::read_dir(machines_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        if let Ok(content) = fs::read_to_string(&path) {
-                            if let Ok(m) = serde_json::from_str::<MachineAllocationFile>(&content) {
-                                result.insert(file_stem.to_string(), m);
-                            }
-                        }
+        self.try_load_all_machines().unwrap_or_default()
+    }
+
+    pub(crate) fn write_fixed_services_unlocked(
+        &self,
+        data: &FixedServicesFile,
+    ) -> Result<(), String> {
+        let path = self.registry_dir.join("fixed-services.json");
+        atomic_write_json(&path, data)
+    }
+
+    pub(crate) fn write_canonical_apps_unlocked(
+        &self,
+        data: &CanonicalAppsFile,
+    ) -> Result<(), String> {
+        let path = self.registry_dir.join("canonical-apps.json");
+        atomic_write_json(&path, data)
+    }
+
+    pub(crate) fn write_ports_json_from_merged_unlocked(
+        &self,
+        merged: &[MergedPortItem],
+    ) -> Result<(), String> {
+        let legacy = LegacyPortsFile {
+            version: "2.0.0".to_string(),
+            last_updated: Some(chrono_iso_now()),
+            ports: merged
+                .iter()
+                .map(|m| LegacyPortItem {
+                    name: m.name.clone(),
+                    port: m.port,
+                    github: m.repo.clone(),
+                    tunnel: m.tunnel.clone(),
+                })
+                .collect(),
+        };
+
+        let config_ports_path = self.config_dir.join("ports.json");
+        atomic_write_json(&config_ports_path, &legacy)
+    }
+
+    pub(crate) fn merge_state(
+        fixed: &FixedServicesFile,
+        canonical: &CanonicalAppsFile,
+        machines: &HashMap<String, MachineAllocationFile>,
+    ) -> Vec<MergedPortItem> {
+        let mut merged: Vec<MergedPortItem> = Vec::new();
+        let mut seen_names: HashSet<&str> = HashSet::new();
+
+        // 1. Canonical apps
+        for (name, app) in &canonical.apps {
+            seen_names.insert(name.as_str());
+            merged.push(MergedPortItem {
+                name: name.clone(),
+                port: app.port,
+                scope: "canonical-global".to_string(),
+                entry_type: "custom".to_string(),
+                tunnel: app.tunnel.clone(),
+                repo: app.repo.clone().unwrap_or_else(|| "Local Only".to_string()),
+                description: app.description.clone().unwrap_or_default(),
+            });
+        }
+
+        // 2. Fixed services
+        for (name, svc) in &fixed.services {
+            if seen_names.insert(name.as_str()) {
+                merged.push(MergedPortItem {
+                    name: name.clone(),
+                    port: svc.port,
+                    scope: svc
+                        .scope
+                        .clone()
+                        .unwrap_or_else(|| "machine-local".to_string()),
+                    entry_type: "fixed_third_party".to_string(),
+                    tunnel: svc.tunnel.clone(),
+                    repo: "Local Only".to_string(),
+                    description: svc.description.clone().unwrap_or_default(),
+                });
+            }
+        }
+
+        // 3. Machine-specific allocations (deterministic order by machine id)
+        let mut machine_ids: Vec<&String> = machines.keys().collect();
+        machine_ids.sort();
+        for m_id in machine_ids {
+            if let Some(m_data) = machines.get(m_id) {
+                for (name, alloc) in &m_data.allocated {
+                    if seen_names.insert(name.as_str()) {
+                        merged.push(MergedPortItem {
+                            name: name.clone(),
+                            port: alloc.port,
+                            scope: format!("machine:{}", m_id),
+                            entry_type: "machine_allocated".to_string(),
+                            tunnel: alloc.tunnel.clone(),
+                            repo: alloc
+                                .repo
+                                .clone()
+                                .unwrap_or_else(|| "Local Only".to_string()),
+                            description: alloc.description.clone().unwrap_or_default(),
+                        });
                     }
                 }
             }
         }
-        result
+
+        merged.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.name.cmp(&b.name)));
+        merged
     }
 
     pub fn save_fixed_services(&self, data: &FixedServicesFile) -> Result<(), String> {
         self.with_write_lock(|| {
-            let path = self.registry_dir.join("fixed-services.json");
-            atomic_write_json(&path, data)?;
-            self.sync_ports_json()
+            let _ = self.try_load_fixed_services()?;
+            let canonical = self.try_load_canonical_apps()?;
+            let machines = self.try_load_all_machines()?;
+
+            self.write_fixed_services_unlocked(data)?;
+            let merged = Self::merge_state(data, &canonical, &machines);
+            self.write_ports_json_from_merged_unlocked(&merged)
         })
     }
 
     pub fn save_canonical_apps(&self, data: &CanonicalAppsFile) -> Result<(), String> {
         self.with_write_lock(|| {
-            let path = self.registry_dir.join("canonical-apps.json");
-            atomic_write_json(&path, data)?;
-            self.sync_ports_json()
+            let fixed = self.try_load_fixed_services()?;
+            let _ = self.try_load_canonical_apps()?;
+            let machines = self.try_load_all_machines()?;
+
+            self.write_canonical_apps_unlocked(data)?;
+            let merged = Self::merge_state(&fixed, data, &machines);
+            self.write_ports_json_from_merged_unlocked(&merged)
+        })
+    }
+
+    pub fn update_canonical_apps(
+        &self,
+        f: impl FnOnce(&mut CanonicalAppsFile) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.with_write_lock(|| {
+            let fixed = self.try_load_fixed_services()?;
+            let mut canonical = self.try_load_canonical_apps()?;
+            let machines = self.try_load_all_machines()?;
+
+            f(&mut canonical)?;
+
+            self.write_canonical_apps_unlocked(&canonical)?;
+            let merged = Self::merge_state(&fixed, &canonical, &machines);
+            self.write_ports_json_from_merged_unlocked(&merged)
         })
     }
 
@@ -347,72 +675,30 @@ impl PortRegistry {
         item: MachineAllocationItem,
     ) -> Result<(), String> {
         self.with_write_lock(|| {
+            let fixed = self.try_load_fixed_services()?;
+            let canonical = self.try_load_canonical_apps()?;
+            let mut machines = self.try_load_all_machines()?;
+            let mut machine_data = self.try_load_machine_allocations(node_id)?;
+
             let path = self
                 .registry_dir
                 .join("machines")
                 .join(format!("{}.json", node_id));
-            let mut machine_data = self.load_machine_allocations(node_id);
             machine_data.node_id = node_id.to_string();
             machine_data.allocated.insert(app_name.to_string(), item);
             atomic_write_json(&path, &machine_data)?;
-            self.sync_ports_json()
+
+            machines.insert(node_id.to_string(), machine_data);
+            let merged = Self::merge_state(&fixed, &canonical, &machines);
+            self.write_ports_json_from_merged_unlocked(&merged)
         })
     }
 
     pub fn get_all_merged(&self) -> Vec<MergedPortItem> {
-        let fixed = self.load_fixed_services().services;
-        let canonical = self.load_canonical_apps().apps;
+        let fixed = self.load_fixed_services();
+        let canonical = self.load_canonical_apps();
         let machines = self.load_all_machines();
-
-        let mut merged: Vec<MergedPortItem> = Vec::new();
-
-        // 1. Canonical apps
-        for (name, app) in canonical {
-            merged.push(MergedPortItem {
-                name,
-                port: app.port,
-                scope: "canonical-global".to_string(),
-                entry_type: "custom".to_string(),
-                tunnel: app.tunnel,
-                repo: app.repo.unwrap_or_else(|| "Local Only".to_string()),
-                description: app.description.unwrap_or_default(),
-            });
-        }
-
-        // 2. Fixed services
-        for (name, svc) in fixed {
-            if !merged.iter().any(|m| m.name == name) {
-                merged.push(MergedPortItem {
-                    name,
-                    port: svc.port,
-                    scope: svc.scope.unwrap_or_else(|| "machine-local".to_string()),
-                    entry_type: "fixed_third_party".to_string(),
-                    tunnel: svc.tunnel,
-                    repo: "Local Only".to_string(),
-                    description: svc.description.unwrap_or_default(),
-                });
-            }
-        }
-
-        // 3. Machine-specific allocations
-        for (m_id, m_data) in machines {
-            for (name, alloc) in m_data.allocated {
-                if !merged.iter().any(|m| m.name == name) {
-                    merged.push(MergedPortItem {
-                        name,
-                        port: alloc.port,
-                        scope: format!("machine:{}", m_id),
-                        entry_type: "machine_allocated".to_string(),
-                        tunnel: alloc.tunnel,
-                        repo: alloc.repo.unwrap_or_else(|| "Local Only".to_string()),
-                        description: alloc.description.unwrap_or_default(),
-                    });
-                }
-            }
-        }
-
-        merged.sort_by_key(|m| m.port);
-        merged
+        Self::merge_state(&fixed, &canonical, &machines)
     }
 
     pub fn find_by_name(&self, name: &str) -> Option<MergedPortItem> {
@@ -427,11 +713,16 @@ impl PortRegistry {
 
     pub fn delete_app(&self, app_name: &str) -> Result<Option<MergedPortItem>, String> {
         self.with_write_lock(|| {
+            let fixed = self.try_load_fixed_services()?;
+            let mut canonical = self.try_load_canonical_apps()?;
+            let mut machines = self.try_load_all_machines()?;
+
             let mut removed_item = None;
+            let mut canonical_changed = false;
 
             // 1. Remove from canonical
-            let mut canonical = self.load_canonical_apps();
             if let Some(app) = canonical.apps.remove(app_name) {
+                canonical_changed = true;
                 removed_item = Some(MergedPortItem {
                     name: app_name.to_string(),
                     port: app.port,
@@ -441,41 +732,50 @@ impl PortRegistry {
                     repo: app.repo.unwrap_or_default(),
                     description: app.description.unwrap_or_default(),
                 });
-                let path = self.registry_dir.join("canonical-apps.json");
-                atomic_write_json(&path, &canonical)?;
             }
 
             // 2. Remove from machine allocations
-            let machines_dir = self.registry_dir.join("machines");
-            if let Ok(entries) = fs::read_dir(&machines_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                        if let Ok(content) = fs::read_to_string(&path) {
-                            if let Ok(mut m) =
-                                serde_json::from_str::<MachineAllocationFile>(&content)
-                            {
-                                if let Some(item) = m.allocated.remove(app_name) {
-                                    if removed_item.is_none() {
-                                        removed_item = Some(MergedPortItem {
-                                            name: app_name.to_string(),
-                                            port: item.port,
-                                            scope: "machine-local".to_string(),
-                                            entry_type: "machine".to_string(),
-                                            tunnel: None,
-                                            repo: String::new(),
-                                            description: String::new(),
-                                        });
-                                    }
-                                    atomic_write_json(&path, &m)?;
-                                }
-                            }
+            let mut modified_machines: Vec<String> = Vec::new();
+            let mut machine_ids: Vec<String> = machines.keys().cloned().collect();
+            machine_ids.sort();
+            for m_id in machine_ids {
+                if let Some(m) = machines.get_mut(&m_id) {
+                    if let Some(item) = m.allocated.remove(app_name) {
+                        modified_machines.push(m_id);
+                        if removed_item.is_none() {
+                            removed_item = Some(MergedPortItem {
+                                name: app_name.to_string(),
+                                port: item.port,
+                                scope: "machine-local".to_string(),
+                                entry_type: "machine".to_string(),
+                                tunnel: item.tunnel,
+                                repo: item.repo.unwrap_or_default(),
+                                description: item.description.unwrap_or_default(),
+                            });
                         }
                     }
                 }
             }
 
-            self.sync_ports_json()?;
+            if canonical_changed {
+                self.write_canonical_apps_unlocked(&canonical)?;
+            }
+
+            for m_id in modified_machines {
+                if let Some(m) = machines.get(&m_id) {
+                    let path = self
+                        .registry_dir
+                        .join("machines")
+                        .join(format!("{}.json", m_id));
+                    atomic_write_json(&path, m)?;
+                }
+            }
+
+            if removed_item.is_some() {
+                let merged = Self::merge_state(&fixed, &canonical, &machines);
+                self.write_ports_json_from_merged_unlocked(&merged)?;
+            }
+
             Ok(removed_item)
         })
     }
@@ -490,8 +790,12 @@ impl PortRegistry {
         }
 
         self.with_write_lock(|| {
-            // Check if new_name already exists
-            if let Some(existing) = self.find_by_name(clean_new) {
+            let fixed = self.try_load_fixed_services()?;
+            let mut canonical = self.try_load_canonical_apps()?;
+            let mut machines = self.try_load_all_machines()?;
+
+            let current_merged = Self::merge_state(&fixed, &canonical, &machines);
+            if let Some(existing) = current_merged.iter().find(|m| m.name == clean_new) {
                 return Err(format!(
                     "Cannot rename: '{}' already exists in registry with port {}",
                     clean_new, existing.port
@@ -499,12 +803,11 @@ impl PortRegistry {
             }
 
             // 1. Try canonical apps
-            let mut canonical = self.load_canonical_apps();
             if let Some(app) = canonical.apps.remove(old_name) {
                 canonical.apps.insert(clean_new.to_string(), app.clone());
-                let path = self.registry_dir.join("canonical-apps.json");
-                atomic_write_json(&path, &canonical)?;
-                self.sync_ports_json()?;
+                self.write_canonical_apps_unlocked(&canonical)?;
+                let merged = Self::merge_state(&fixed, &canonical, &machines);
+                self.write_ports_json_from_merged_unlocked(&merged)?;
                 return Ok(MergedPortItem {
                     name: clean_new.to_string(),
                     port: app.port,
@@ -517,31 +820,28 @@ impl PortRegistry {
             }
 
             // 2. Try machine allocations
-            let machines_dir = self.registry_dir.join("machines");
-            if let Ok(entries) = fs::read_dir(&machines_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                        if let Ok(content) = fs::read_to_string(&path) {
-                            if let Ok(mut m) =
-                                serde_json::from_str::<MachineAllocationFile>(&content)
-                            {
-                                if let Some(item) = m.allocated.remove(old_name) {
-                                    m.allocated.insert(clean_new.to_string(), item.clone());
-                                    atomic_write_json(&path, &m)?;
-                                    self.sync_ports_json()?;
-                                    return Ok(MergedPortItem {
-                                        name: clean_new.to_string(),
-                                        port: item.port,
-                                        scope: "machine-local".to_string(),
-                                        entry_type: "machine".to_string(),
-                                        tunnel: None,
-                                        repo: String::new(),
-                                        description: String::new(),
-                                    });
-                                }
-                            }
-                        }
+            let mut machine_ids: Vec<String> = machines.keys().cloned().collect();
+            machine_ids.sort();
+            for m_id in machine_ids {
+                if let Some(m) = machines.get_mut(&m_id) {
+                    if let Some(item) = m.allocated.remove(old_name) {
+                        m.allocated.insert(clean_new.to_string(), item.clone());
+                        let path = self
+                            .registry_dir
+                            .join("machines")
+                            .join(format!("{}.json", m_id));
+                        atomic_write_json(&path, m)?;
+                        let merged = Self::merge_state(&fixed, &canonical, &machines);
+                        self.write_ports_json_from_merged_unlocked(&merged)?;
+                        return Ok(MergedPortItem {
+                            name: clean_new.to_string(),
+                            port: item.port,
+                            scope: "machine-local".to_string(),
+                            entry_type: "machine".to_string(),
+                            tunnel: item.tunnel,
+                            repo: item.repo.unwrap_or_default(),
+                            description: item.description.unwrap_or_default(),
+                        });
                     }
                 }
             }
@@ -551,38 +851,39 @@ impl PortRegistry {
     }
 
     pub fn sync_ports_json(&self) -> Result<(), String> {
-        let merged = self.get_all_merged();
-        let legacy = LegacyPortsFile {
-            version: "2.0.0".to_string(),
-            last_updated: Some(chrono_iso_now()),
-            ports: merged
-                .into_iter()
-                .map(|m| LegacyPortItem {
-                    name: m.name,
-                    port: m.port,
-                    github: m.repo,
-                    tunnel: m.tunnel,
-                })
-                .collect(),
-        };
-
-        // 1. Sync to ~/.config/portctl/ports.json
-        let config_ports_path = self.config_dir.join("ports.json");
-        let _ = atomic_write_json(&config_ports_path, &legacy);
-
-        Ok(())
+        self.with_write_lock(|| {
+            let merged = self.try_get_all_merged()?;
+            self.write_ports_json_from_merged_unlocked(&merged)
+        })
     }
 }
 
 fn chrono_iso_now() -> String {
-    // Generate ISO 8601 string without pulling heavy chrono crate
-    if let Ok(output) = std::process::Command::new("date")
-        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()
-    {
-        if output.status.success() {
-            return String::from_utf8_lossy(&output.stdout).trim().to_string();
-        }
-    }
-    "2026-10-25T00:00:00Z".to_string()
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (Gregorian calendar from 1970-01-01)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, m, d, hour, minute, second
+    )
 }

@@ -1,13 +1,12 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::constants::get_tunnel_config_path;
-#[cfg(unix)]
-use crate::constants::{get_portctl_config_dir, get_registry_dir};
-use crate::probe::probe_port;
+use crate::constants::{get_tunnel_config_path, DEFAULT_PORT_RANGE};
+use crate::probe::{probe_port, probe_port_range, SocketProbe};
 use crate::registry::PortRegistry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,22 +38,57 @@ impl<'a> DoctorEngine<'a> {
     }
 
     pub fn diagnose(&self, auto_fix: bool) -> DoctorReport {
+        #[cfg(unix)]
+        {
+            self.diagnose_with_chmod(auto_fix, |path, mode| {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut issues = Vec::new();
+            self.finish_diagnose(&mut issues, auto_fix)
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn diagnose_with_chmod<F>(&self, auto_fix: bool, set_mode: F) -> DoctorReport
+    where
+        F: FnMut(&Path, u32) -> std::io::Result<()>,
+    {
         let mut issues = Vec::new();
 
         // 1. Audit Permissions
-        self.check_permissions(&mut issues, auto_fix);
+        self.check_permissions_with(set_mode, &mut issues, auto_fix);
 
-        // 2. Audit Rogue ports in managed range (4000-4050)
-        self.check_rogue_ports(&mut issues);
+        self.finish_diagnose(&mut issues, auto_fix)
+    }
+
+    fn finish_diagnose(&self, issues: &mut Vec<DiagnosticIssue>, auto_fix: bool) -> DoctorReport {
+        // 2. Audit Rogue ports in full allocation range (DEFAULT_PORT_RANGE)
+        self.check_rogue_ports(issues);
 
         // 3. Audit Ghost entries
-        self.check_ghost_entries(&mut issues);
+        self.check_ghost_entries(issues);
 
         // 4. Audit Dangling Cloudflare Ingress rules
-        self.check_dangling_tunnels(&mut issues);
+        self.check_dangling_tunnels(issues);
 
         // 5. Audit Port Hijacks
-        self.check_port_hijacks(&mut issues);
+        self.check_port_hijacks(issues);
+
+        // 6. If auto_fix, refresh ports.json and report any failure as an unresolved ERROR
+        if auto_fix {
+            if let Err(e) = self.registry.sync_ports_json() {
+                issues.push(DiagnosticIssue {
+                    category: "Registry Sync".to_string(),
+                    severity: "ERROR".to_string(),
+                    description: format!("Failed to refresh ports.json: {}", e),
+                    fixable: true,
+                    fixed: false,
+                });
+            }
+        }
 
         let error_count = issues.iter().filter(|i| i.severity == "ERROR").count();
         let warning_count = issues.iter().filter(|i| i.severity == "WARNING").count();
@@ -62,13 +96,8 @@ impl<'a> DoctorEngine<'a> {
         let total_issues = issues.len();
         let is_healthy = error_count == 0;
 
-        // If auto_fix, resync ports.json
-        if auto_fix {
-            let _ = self.registry.sync_ports_json();
-        }
-
         DoctorReport {
-            issues,
+            issues: std::mem::take(issues),
             total_issues,
             error_count,
             warning_count,
@@ -78,92 +107,215 @@ impl<'a> DoctorEngine<'a> {
     }
 
     #[cfg(unix)]
-    fn check_permissions(&self, issues: &mut Vec<DiagnosticIssue>, auto_fix: bool) {
-        let config_dir = get_portctl_config_dir();
+    pub fn check_permissions_with<F>(
+        &self,
+        mut set_mode: F,
+        issues: &mut Vec<DiagnosticIssue>,
+        auto_fix: bool,
+    ) where
+        F: FnMut(&Path, u32) -> std::io::Result<()>,
+    {
+        let config_dir = &self.registry.config_dir;
         if config_dir.exists() {
-            if let Ok(meta) = fs::metadata(&config_dir) {
-                let mode = meta.permissions().mode() & 0o777;
-                if mode != 0o700 {
-                    let mut fixed = false;
-                    if auto_fix {
-                        let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700));
-                        fixed = true;
+            match fs::metadata(config_dir) {
+                Ok(meta) => {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode != 0o700 {
+                        let (severity, description, fixed) = if auto_fix {
+                            match set_mode(config_dir, 0o700) {
+                                Ok(()) => (
+                                    "WARNING".to_string(),
+                                    format!(
+                                        "Directory {:?} permissions are 0{:o} (recommended: 0700).",
+                                        config_dir, mode
+                                    ),
+                                    true,
+                                ),
+                                Err(e) => (
+                                    "ERROR".to_string(),
+                                    format!(
+                                        "Directory {:?} permissions are 0{:o} (recommended: 0700); failed to fix permissions: {}.",
+                                        config_dir, mode, e
+                                    ),
+                                    false,
+                                ),
+                            }
+                        } else {
+                            (
+                                "WARNING".to_string(),
+                                format!(
+                                    "Directory {:?} permissions are 0{:o} (recommended: 0700).",
+                                    config_dir, mode
+                                ),
+                                false,
+                            )
+                        };
+                        issues.push(DiagnosticIssue {
+                            category: "Permissions".to_string(),
+                            severity,
+                            description,
+                            fixable: true,
+                            fixed,
+                        });
                     }
+                }
+                Err(e) if auto_fix => {
                     issues.push(DiagnosticIssue {
                         category: "Permissions".to_string(),
-                        severity: "WARNING".to_string(),
+                        severity: "ERROR".to_string(),
                         description: format!(
-                            "Directory {:?} permissions are 0{:o} (recommended: 0700).",
-                            config_dir, mode
+                            "Failed to inspect directory {:?} permissions: {}.",
+                            config_dir, e
                         ),
                         fixable: true,
-                        fixed,
+                        fixed: false,
                     });
                 }
+                Err(_) => {}
             }
         }
 
-        let registry_dir = get_registry_dir();
+        let registry_dir = &self.registry.registry_dir;
         if registry_dir.exists() {
-            if let Ok(entries) = fs::read_dir(&registry_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        if let Ok(meta) = fs::metadata(&path) {
-                            let mode = meta.permissions().mode() & 0o777;
-                            if mode != 0o600 {
-                                let mut fixed = false;
-                                if auto_fix {
-                                    let _ = fs::set_permissions(
-                                        &path,
-                                        fs::Permissions::from_mode(0o600),
-                                    );
-                                    fixed = true;
+            match fs::read_dir(registry_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file() {
+                            match fs::metadata(&path) {
+                                Ok(meta) => {
+                                    let mode = meta.permissions().mode() & 0o777;
+                                    if mode != 0o600 {
+                                        let (severity, description, fixed) = if auto_fix {
+                                            match set_mode(&path, 0o600) {
+                                                Ok(()) => (
+                                                    "WARNING".to_string(),
+                                                    format!(
+                                                        "File {:?} permissions are 0{:o} (recommended: 0600).",
+                                                        path.file_name().unwrap_or_default(),
+                                                        mode
+                                                    ),
+                                                    true,
+                                                ),
+                                                Err(e) => (
+                                                    "ERROR".to_string(),
+                                                    format!(
+                                                        "File {:?} permissions are 0{:o} (recommended: 0600); failed to fix permissions: {}.",
+                                                        path.file_name().unwrap_or_default(),
+                                                        mode,
+                                                        e
+                                                    ),
+                                                    false,
+                                                ),
+                                            }
+                                        } else {
+                                            (
+                                                "WARNING".to_string(),
+                                                format!(
+                                                    "File {:?} permissions are 0{:o} (recommended: 0600).",
+                                                    path.file_name().unwrap_or_default(),
+                                                    mode
+                                                ),
+                                                false,
+                                            )
+                                        };
+                                        issues.push(DiagnosticIssue {
+                                            category: "Permissions".to_string(),
+                                            severity,
+                                            description,
+                                            fixable: true,
+                                            fixed,
+                                        });
+                                    }
                                 }
-                                issues.push(DiagnosticIssue {
-                                    category: "Permissions".to_string(),
-                                    severity: "WARNING".to_string(),
-                                    description: format!(
-                                        "File {:?} permissions are 0{:o} (recommended: 0600).",
-                                        path.file_name().unwrap_or_default(),
-                                        mode
-                                    ),
-                                    fixable: true,
-                                    fixed,
-                                });
+                                Err(e) if auto_fix => {
+                                    issues.push(DiagnosticIssue {
+                                        category: "Permissions".to_string(),
+                                        severity: "ERROR".to_string(),
+                                        description: format!(
+                                            "Failed to inspect file {:?} permissions: {}.",
+                                            path.file_name().unwrap_or_default(),
+                                            e
+                                        ),
+                                        fixable: true,
+                                        fixed: false,
+                                    });
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
                 }
+                Err(e) if auto_fix => {
+                    issues.push(DiagnosticIssue {
+                        category: "Permissions".to_string(),
+                        severity: "ERROR".to_string(),
+                        description: format!(
+                            "Failed to inspect registry directory {:?} permissions: {}.",
+                            registry_dir, e
+                        ),
+                        fixable: true,
+                        fixed: false,
+                    });
+                }
+                Err(_) => {}
             }
         }
     }
 
-    #[cfg(not(unix))]
-    fn check_permissions(&self, _issues: &mut Vec<DiagnosticIssue>, _auto_fix: bool) {
-        // POSIX permission modes are not applicable on Windows
+    fn check_rogue_ports(&self, issues: &mut Vec<DiagnosticIssue>) {
+        // Single batched range scan aligned with DEFAULT_PORT_RANGE (4000..=4999)
+        let probes = probe_port_range(DEFAULT_PORT_RANGE.0, DEFAULT_PORT_RANGE.1);
+        self.check_rogue_ports_from_probes(&probes, issues);
     }
 
-    fn check_rogue_ports(&self, issues: &mut Vec<DiagnosticIssue>) {
-        // Inspect range 4000..=4050
-        for p in 4000..=4050 {
-            if self.registry.find_by_port(p).is_none() {
-                let probe = probe_port(p);
-                if probe.is_listening {
-                    issues.push(DiagnosticIssue {
-                        category: "Rogue Port".to_string(),
-                        severity: "WARNING".to_string(),
-                        description: format!(
-                            "Port {} is listening (PID {:?}, cmd {:?}) but is not registered in portctl.",
-                            p,
-                            probe.pid.unwrap_or_else(|| "?".to_string()),
-                            probe.command.unwrap_or_else(|| "?".to_string())
-                        ),
-                        fixable: false,
-                        fixed: false,
-                    });
-                }
+    pub fn check_rogue_ports_from_probes(
+        &self,
+        probes: &BTreeMap<u16, SocketProbe>,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        let registered_ports: HashSet<u16> = self
+            .registry
+            .get_all_merged()
+            .into_iter()
+            .map(|item| item.port)
+            .collect();
+
+        for (&port, probe) in probes {
+            if port < DEFAULT_PORT_RANGE.0 || port > DEFAULT_PORT_RANGE.1 {
+                continue;
             }
+            if registered_ports.contains(&port) || !probe.is_listening {
+                continue;
+            }
+
+            let description = if probe.has_ambiguous_owners() && !probe.listeners.is_empty() {
+                let details: Vec<String> = probe
+                    .listeners
+                    .iter()
+                    .map(|l| format!("PID {} ({} @ {})", l.pid, l.command, l.address))
+                    .collect();
+                format!(
+                    "Port {} is listening ({}) but is not registered in portctl.",
+                    port,
+                    details.join(", ")
+                )
+            } else {
+                format!(
+                    "Port {} is listening (PID {:?}, cmd {:?}) but is not registered in portctl.",
+                    port,
+                    probe.pid.clone().unwrap_or_else(|| "?".to_string()),
+                    probe.command.clone().unwrap_or_else(|| "?".to_string())
+                )
+            };
+
+            issues.push(DiagnosticIssue {
+                category: "Rogue Port".to_string(),
+                severity: "WARNING".to_string(),
+                description,
+                fixable: false,
+                fixed: false,
+            });
         }
     }
 
@@ -226,29 +378,59 @@ impl<'a> DoctorEngine<'a> {
     }
 
     fn check_port_hijacks(&self, issues: &mut Vec<DiagnosticIssue>) {
+        self.check_port_hijacks_with(probe_port, issues);
+    }
+
+    pub fn check_port_hijacks_with<F>(&self, prober: F, issues: &mut Vec<DiagnosticIssue>)
+    where
+        F: Fn(u16) -> SocketProbe,
+    {
         let all = self.registry.get_all_merged();
         for item in all {
-            let probe = probe_port(item.port);
-            if probe.is_listening {
-                if let Some(ref cmd) = probe.command {
-                    // Check if process command is an obvious completely mismatched program
-                    let cmd_lower = cmd.to_lowercase();
-                    if cmd_lower.contains("docker-proxy")
-                        && !item.name.contains("docker")
-                        && !item.name.contains("postgres")
-                        && !item.name.contains("redis")
+            if item.name.contains("docker")
+                || item.name.contains("postgres")
+                || item.name.contains("redis")
+            {
+                continue;
+            }
+
+            let probe = prober(item.port);
+            if !probe.is_listening {
+                continue;
+            }
+
+            if !probe.listeners.is_empty() {
+                let mut reported_pids: HashSet<String> = HashSet::new();
+                for listener in &probe.listeners {
+                    if listener.command.to_lowercase().contains("docker-proxy")
+                        && reported_pids.insert(listener.pid.clone())
                     {
                         issues.push(DiagnosticIssue {
                             category: "Potential Hijack".to_string(),
                             severity: "WARNING".to_string(),
                             description: format!(
                                 "Port {} (assigned to '{}') is listening under docker-proxy (PID {:?}).",
-                                item.port, item.name, probe.pid.unwrap_or_else(|| "?".to_string())
+                                item.port, item.name, listener.pid
                             ),
                             fixable: false,
                             fixed: false,
                         });
                     }
+                }
+            } else if let Some(ref cmd) = probe.command {
+                if cmd.to_lowercase().contains("docker-proxy") {
+                    issues.push(DiagnosticIssue {
+                        category: "Potential Hijack".to_string(),
+                        severity: "WARNING".to_string(),
+                        description: format!(
+                            "Port {} (assigned to '{}') is listening under docker-proxy (PID {:?}).",
+                            item.port,
+                            item.name,
+                            probe.pid.unwrap_or_else(|| "?".to_string())
+                        ),
+                        fixable: false,
+                        fixed: false,
+                    });
                 }
             }
         }

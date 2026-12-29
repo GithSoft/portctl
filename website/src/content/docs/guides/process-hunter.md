@@ -1,60 +1,34 @@
 ---
-title: Process Hunter (Graceful Termination)
-description: Progressive SIGTERM to SIGKILL socket reclamation with system guardrails.
+title: Inspect and stop listeners
+description: Check who owns a TCP port before stopping a local process.
 ---
 
-When developing microservices, zombie processes or abrupt terminal crashes frequently hold TCP sockets hostage, resulting in the dreaded `Error: listen EADDRINUSE :::3000`.
+## Identify the owner
 
-`portctl kill` provides a safe, progressive process hunter designed to release sockets without causing database corruption or data loss.
-
-## Basic Usage
-
-Terminate the process occupying a specific port or assigned service:
-
-```bash
-# Kill by port number
-portctl kill 3000
-
-# Kill by application name
-portctl kill web-frontend
+```sh
+portctl check 4001
+portctl check api
 ```
 
-## Progressive Signal Escalation
+A project name resolves to a saved port. The program listening there may
+have changed since the assignment was created. Compare the command, PID,
+user and listening address with the server you started. Unix process
+details require `lsof` and permission to see the listener.
 
-Instead of blindly issuing `kill -9` (`SIGKILL`) which truncates database transactions and corrupts state files, `portctl` executes a 2-stage progressive escalation:
+IPv4 and IPv6 listeners can share a port number. If ownership is unclear,
+stop the server from its original terminal or service manager.
 
-```
-[Target Process Detected]
-        │
-        ▼ (Stage 1)
-[Send SIGTERM] (Graceful termination signal)
-        │
-        ▼ (3,000ms Polling Loop)
-Is process still alive?
- ├── NO  ──▶ [Success] Socket released cleanly!
- └── YES ──▶ (Stage 2)
-             [Send SIGKILL] (Forced immediate kernel termination)
-```
+## Stop a known process
 
-1. **Stage 1 (SIGTERM)**: Sends `SIGTERM` to the process. Most HTTP frameworks (Express, Fastify, Spring, Actix, Axum) intercept this signal to drain active client connections, flush logs, and close open database pools.
-2. **Grace Period**: Polls the process table every 200ms for up to 3 seconds (`3000ms`).
-3. **Stage 2 (SIGKILL Fallback)**: If the process hangs, enters a deadlock, or refuses to terminate after 3 seconds, `portctl` escalates to `SIGKILL` (`kill -9`) to guarantee that the port is freed.
+Prefer Ctrl-C in the server terminal. For a verified development process
+on port 4001, use `portctl kill 4001`. On Unix the command attempts SIGTERM
+before escalating to SIGKILL. The latter can interrupt writes.
 
----
+Protected ports include SSH, PostgreSQL, Redis and Docker. Avoid `--force`
+in scripts. It bypasses safeguards for sensitive targets.
 
-## Security Guardrails
+## Remove a mapping
 
-To protect against accidental system disruption, `portctl kill` enforces built-in safety boundaries:
-
-- **System PID Protection**: Never kills `PID <= 1` (kernel/init/systemd/launchd).
-- **Protected Ports**: Rejects killing critical infrastructure ports unless `--force` is explicitly provided:
-  - SSH (`22`)
-  - HTTP/HTTPS (`80`, `443`)
-  - Databases (`5432`, `3306`, `27017`, `6379`)
-  - Docker daemon (`2375`, `2376`)
-
-```bash
-# Protected port rejection
-portctl kill 5432
-# Output: Error: Port 5432 is a protected infrastructure port. Use --force to override.
-```
+Builds after v2.1.0 support `portctl delete api`. This removes a registration.
+It does not stop a server or clean up a public route. Remove any
+[Cloudflare ingress](/guides/cloudflare-tunnel/) before deleting the mapping.

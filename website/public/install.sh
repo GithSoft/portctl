@@ -1,12 +1,12 @@
 #!/bin/sh
 # portctl universal standalone installer
-# https://github.com/tackelua/portctl
-# https://portctl.githsoft.com
+# https://github.com/GithSoft/portctl
+# https://portctl.pages.dev
 #
 # Usage:
-#   curl -fsSL https://portctl.githsoft.com/install.sh | sh
+#   curl -fsSL https://portctl.pages.dev/install.sh | sh
 #   or:
-#   curl -fsSL https://raw.githubusercontent.com/tackelua/portctl/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/GithSoft/portctl/main/install.sh | sh
 #
 set -e
 
@@ -30,7 +30,7 @@ log_error() {
 }
 
 main() {
-    REPO="tackelua/portctl"
+    REPO="GithSoft/portctl"
 
     # 1. Detect OS & Architecture
     OS="$(uname -s)"
@@ -63,7 +63,7 @@ main() {
             esac
             ;;
         *)
-            log_error "Unsupported operating system: $OS. On Windows, please use PowerShell: irm https://portctl.githsoft.com/install.ps1 | iex"
+            log_error "Unsupported operating system: $OS. On Windows, please use PowerShell: irm https://portctl.pages.dev/install.ps1 | iex"
             exit 1
             ;;
     esac
@@ -114,40 +114,57 @@ main() {
 
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL "$DOWNLOAD_URL" -o "$ARCHIVE_NAME"
-        curl -fsSL "$CHECKSUM_URL" -o "${ARCHIVE_NAME}.sha256" 2>/dev/null || true
+        if ! curl -fsSL "$CHECKSUM_URL" -o "${ARCHIVE_NAME}.sha256"; then
+            log_error "Failed to download SHA256 checksum from $CHECKSUM_URL."
+            exit 1
+        fi
     elif command -v wget >/dev/null 2>&1; then
         wget -q "$DOWNLOAD_URL" -O "$ARCHIVE_NAME"
-        wget -q "$CHECKSUM_URL" -O "${ARCHIVE_NAME}.sha256" 2>/dev/null || true
+        if ! wget -q "$CHECKSUM_URL" -O "${ARCHIVE_NAME}.sha256"; then
+            log_error "Failed to download SHA256 checksum from $CHECKSUM_URL."
+            exit 1
+        fi
     else
         log_error "Neither curl nor wget found in PATH."
         exit 1
     fi
 
-    # 4. Checksum verification
-    if [ -s "${ARCHIVE_NAME}.sha256" ]; then
-        if command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1; then
-            log_info "Verifying SHA256 checksum..."
-            VERIFIED=0
-            if command -v shasum >/dev/null 2>&1; then
-                if shasum -a 256 -c "${ARCHIVE_NAME}.sha256" >/dev/null 2>&1; then
-                    VERIFIED=1
-                fi
-            elif command -v sha256sum >/dev/null 2>&1; then
-                if sha256sum -c "${ARCHIVE_NAME}.sha256" >/dev/null 2>&1; then
-                    VERIFIED=1
-                fi
-            fi
-
-            if [ "$VERIFIED" -eq 1 ]; then
-                log_success "Checksum verified."
-            else
-                log_error "SHA256 checksum verification failed! Download may be corrupted or compromised."
-                exit 1
-            fi
-        else
-            log_info "Neither shasum nor sha256sum found, skipping checksum verification."
-        fi
+    # 4. Checksum verification (fail closed if missing, unreadable, or invalid)
+    if [ ! -s "${ARCHIVE_NAME}.sha256" ]; then
+        log_error "SHA256 checksum file is missing or empty."
+        exit 1
     fi
+
+    CHECKSUM_LINE=$(tr -d '\r' < "${ARCHIVE_NAME}.sha256" | awk 'NF { print; exit }')
+    EXPECTED_HASH=$(printf '%s\n' "$CHECKSUM_LINE" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')
+    EXPECTED_FILE=$(printf '%s\n' "$CHECKSUM_LINE" | awk '{ print $2 }' | sed 's/^\*//; s#^\./##')
+
+    if ! printf '%s\n' "$EXPECTED_HASH" | grep -Eq '^[0-9a-f]{64}$'; then
+        log_error "Invalid SHA256 checksum format in ${ARCHIVE_NAME}.sha256."
+        exit 1
+    fi
+
+    if [ -n "$EXPECTED_FILE" ] && [ "$EXPECTED_FILE" != "$ARCHIVE_NAME" ]; then
+        log_error "SHA256 checksum file target mismatch: expected ${ARCHIVE_NAME}, found ${EXPECTED_FILE}."
+        exit 1
+    fi
+
+    log_info "Verifying SHA256 checksum..."
+    if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL_HASH=$(sha256sum "$ARCHIVE_NAME" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')
+    elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL_HASH=$(shasum -a 256 "$ARCHIVE_NAME" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')
+    else
+        log_error "Cannot verify SHA256 checksum: neither sha256sum nor shasum found in PATH."
+        exit 1
+    fi
+
+    if ! printf '%s\n' "$ACTUAL_HASH" | grep -Eq '^[0-9a-f]{64}$' || [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
+        log_error "SHA256 checksum verification failed! Download may be corrupted or compromised."
+        exit 1
+    fi
+
+    log_success "Checksum verified."
 
     tar -xzf "$ARCHIVE_NAME"
 
