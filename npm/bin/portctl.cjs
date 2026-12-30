@@ -98,7 +98,7 @@ function launch(args = process.argv.slice(2), options = {}) {
 
   if (platform !== 'win32' && typeof execve === 'function') {
     try {
-      execve(binaryPath, [binaryPath, ...args], cleanEnv);
+      execve(binaryPath, ['portctl', ...args], cleanEnv);
       return 0;
     } catch (err) {
       stderr.write(`Failed to execute portctl (${binaryPath}): ${err.message}\n`);
@@ -110,6 +110,7 @@ function launch(args = process.argv.slice(2), options = {}) {
   let child;
   try {
     child = spawn(binaryPath, args, {
+      argv0: 'portctl',
       stdio: 'inherit',
       env: cleanEnv,
       windowsHide: false,

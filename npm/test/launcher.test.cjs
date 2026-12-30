@@ -148,7 +148,7 @@ test('launch uses execve on Unix when available and passes sanitized env', () =>
   const expectedPath = path.join('/pkg/binaries', 'portctl-linux-x86_64');
   assert.deepEqual(execCall, {
     file: expectedPath,
-    args: [expectedPath, 'list', '--json'],
+    args: ['portctl', 'list', '--json'],
     env: { PORTCTL_HOME: '/tmp/home' },
   });
 });
@@ -210,7 +210,7 @@ test('launch uses direct spawn on Windows even if execve is present', () => {
   assert.deepEqual(spawnCall, {
     file: path.join('/pkg/binaries', 'portctl-windows-x86_64.exe'),
     args: ['get', 'api'],
-    opts: { stdio: 'inherit', env: { FOO: 'bar' }, windowsHide: false },
+    opts: { argv0: 'portctl', stdio: 'inherit', env: { FOO: 'bar' }, windowsHide: false },
   });
 
   assert.equal(fakeProc.listenerCount('SIGINT'), 1);
@@ -230,6 +230,8 @@ test('launch Unix spawn fallback forwards signals and handles spawn error', () =
   let killedSelf = null;
   let exitCode = null;
 
+  let spawnOpts = null;
+
   launch(['run', '--', 'app'], {
     platform: 'linux',
     arch: 'x64',
@@ -244,8 +246,13 @@ test('launch Unix spawn fallback forwards signals and handles spawn error', () =
     exit: (code) => {
       exitCode = code;
     },
-    spawn: () => child,
+    spawn: (_file, _args, opts) => {
+      spawnOpts = opts;
+      return child;
+    },
   });
+
+  assert.equal(spawnOpts.argv0, 'portctl');
 
   fakeProc.emit('SIGTERM');
   assert.deepEqual(forwarded, ['SIGTERM']);

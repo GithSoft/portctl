@@ -113,3 +113,11 @@ jobs:
               exit 1
               ;;
           esac
+
+          help_output="$(./node_modules/.bin/portctl --help | tr -d '\r')"
+          echo "Installed portctl --help:"
+          printf '%s\n' "${help_output}"
+          if ! printf '%s\n' "${help_output}" | grep -Fxq 'Usage: portctl <COMMAND>'; then
+            echo "Help mismatch: expected 'Usage: portctl <COMMAND>' in installed --help output." >&2
+            exit 1
+          fi
