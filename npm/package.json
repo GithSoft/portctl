@@ -1,0 +1,46 @@
+{
+  "name": "@githsoft/portctl",
+  "version": "2.2.0",
+  "description": "Assign and reuse local development ports across projects",
+  "license": "MIT",
+  "type": "commonjs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GithSoft/portctl.git"
+  },
+  "homepage": "https://github.com/GithSoft/portctl",
+  "bugs": {
+    "url": "https://github.com/GithSoft/portctl/issues"
+  },
+  "keywords": [
+    "port-manager",
+    "portctl",
+    "port-management",
+    "cloudflare-tunnel",
+    "devtool"
+  ],
+  "bin": {
+    "portctl": "bin/portctl.cjs"
+  },
+  "files": [
+    "bin/portctl.cjs",
+    "binaries/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

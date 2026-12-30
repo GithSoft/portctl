@@ -3,7 +3,21 @@ title: Installation
 description: Install a release or build the CLI from a checkout.
 ---
 
-## Install a release
+## npm
+
+With Node.js 22.15 or newer, install the CLI globally or run it once with npx.
+
+```sh
+npm install -g @githsoft/portctl
+npx @githsoft/portctl --version
+```
+
+Keep the `@githsoft/` scope. The unscoped package belongs to another project.
+The package bundles the four release binaries and works with `--ignore-scripts`.
+It supports macOS on Apple Silicon and Intel, Linux x86-64 with glibc and
+Windows x86-64.
+
+## Standalone binary
 
 Choose the archive for your machine from [GitHub Releases](https://github.com/GithSoft/portctl/releases/latest).
 Releases include macOS on Apple Silicon and Intel, Linux x86-64 with glibc

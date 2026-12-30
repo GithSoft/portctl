@@ -228,3 +228,85 @@ jobs:
             --verify-tag \
             --title "${TAG}" \
             --notes-file release-notes.md
+
+  publish-npm:
+    name: Publish npm Package
+    needs: publish
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && !contains(github.ref_name, '-') && !contains(github.ref_name, '+')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Stage and pack npm package
+        id: pack
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable semver tag (vX.Y.Z), got '${TAG}'." >&2
+            exit 1
+          fi
+
+          node --version
+          npm --version
+
+          node npm/stage.cjs dist "${TAG}"
+
+          pack_dir="${RUNNER_TEMP}/npm-pack"
+          mkdir -p "${pack_dir}"
+          (
+            cd target/npm-package
+            npm pack --pack-destination "${pack_dir}"
+          )
+
+          shopt -s nullglob
+          tarballs=("${pack_dir}"/*.tgz)
+          if [[ "${#tarballs[@]}" -ne 1 ]]; then
+            echo "Expected exactly 1 packed tarball in ${pack_dir}, found ${#tarballs[@]}." >&2
+            ls -la "${pack_dir}" >&2
+            exit 1
+          fi
+
+          echo "path=${tarballs[0]}" >> "${GITHUB_OUTPUT}"
+
+      - name: Smoke-test packed tarball
+        env:
+          TAG: ${{ github.ref_name }}
+          TARBALL: ${{ steps.pack.outputs.path }}
+        run: |
+          set -euo pipefail
+          expected_version="${TAG#v}"
+          prefix="${RUNNER_TEMP}/npm-smoke"
+          mkdir -p "${prefix}"
+
+          npm install --prefix "${prefix}" --no-save --ignore-scripts "${TARBALL}"
+
+          version_output="$("${prefix}/node_modules/.bin/portctl" --version | tr -d '\r')"
+          echo "Installed portctl --version: ${version_output}"
+          if [[ "${version_output}" != "portctl ${expected_version}" ]]; then
+            echo "Version mismatch: expected 'portctl ${expected_version}', got '${version_output}'." >&2
+            exit 1
+          fi
+
+      - name: Publish tarball to npm
+        env:
+          TARBALL: ${{ steps.pack.outputs.path }}
+        run: npm publish "${TARBALL}" --access public --provenance

@@ -19,6 +19,18 @@ directory. Do not use a personal registry for concurrency tests.
 Use simulated process and tunnel commands for failure cases. Never send a
 signal to an unrelated listener or change live DNS during a test.
 
+## npm distribution
+
+Keep `npm/package.json` in sync with the version in `Cargo.toml`.
+Run `node --test npm/test/launcher.test.cjs` with Node.js 22.15 or newer.
+The PR workflow uses pinned v2.2.0 binaries to test the launcher on four
+platforms. Its fixture version is independent of the next release.
+
+For stable tags, `release.yml` stages the four newly built binaries with
+`node npm/stage.cjs dist "$GITHUB_REF_NAME"`, then packs, installs and checks
+the tarball before publishing it through npm trusted publishing. Only
+`target/npm-package/` contains the complete package. Do not publish from `npm/`.
+
 ## Project layout
 
 - `src/main.rs` defines the commands. Keep script output separate from diagnostics.
