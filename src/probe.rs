@@ -639,12 +639,54 @@ impl Drop for FdGuard {
 }
 
 #[cfg(unix)]
-fn try_raw_bind_ipv4(ip: [u8; 4], port: u16, reuse_addr: bool) -> Result<(), std::io::Error> {
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+fn open_cloexec_tcp_socket(domain: libc::c_int) -> Result<FdGuard, std::io::Error> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let sock_type = libc::SOCK_STREAM;
+
+    let fd = unsafe { libc::socket(domain, sock_type, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let _guard = FdGuard(fd);
+    let guard = FdGuard(fd);
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    Ok(guard)
+}
+
+#[cfg(unix)]
+fn try_raw_bind_ipv4(ip: [u8; 4], port: u16, reuse_addr: bool) -> Result<(), std::io::Error> {
+    let guard = open_cloexec_tcp_socket(libc::AF_INET)?;
+    let fd = guard.0;
 
     if reuse_addr {
         let opt: libc::c_int = 1;
@@ -693,11 +735,8 @@ fn try_raw_bind_ipv4(ip: [u8; 4], port: u16, reuse_addr: bool) -> Result<(), std
 
 #[cfg(unix)]
 fn try_raw_bind_ipv6(ip: [u8; 16], port: u16, reuse_addr: bool) -> Result<(), std::io::Error> {
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _guard = FdGuard(fd);
+    let guard = open_cloexec_tcp_socket(libc::AF_INET6)?;
+    let fd = guard.0;
 
     let v6only: libc::c_int = 1;
     unsafe {
@@ -963,6 +1002,70 @@ pub(crate) fn is_port_strictly_free(port: u16) -> bool {
 /// Conservatively classify whether a port is strictly free, in use, or unverifiable.
 /// Unlike `probe_port`, permission-denied or unsupported-family states are never
 /// reported as `Free`, keeping stale-entry cleanup conservative.
+#[cfg(unix)]
+pub(crate) fn check_port_liveness(port: u16) -> PortLiveness {
+    if port == 0 {
+        return PortLiveness::Unverifiable("port 0 is invalid".to_string());
+    }
+
+    // Strict wildcard IPv4 (0.0.0.0) and IPv6-only ([::], IPV6_V6ONLY=1) probes
+    // with SO_REUSEADDR=0 detect listeners on any loopback or wildcard address
+    // without sequentially re-binding overlapping addresses on the same port
+    // (which can self-collide on Unix if a sibling thread forks mid-probe).
+    let checks = [
+        ("0.0.0.0", try_raw_bind_ipv4([0, 0, 0, 0], port, false)),
+        ("[::]", try_raw_bind_ipv6([0; 16], port, false)),
+    ];
+
+    let mut checked_any = false;
+    let mut saw_permission_denied = false;
+    let mut other_err: Option<String> = None;
+
+    for (label, result) in checks {
+        match result {
+            Ok(()) => {
+                checked_any = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                return PortLiveness::InUse;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                saw_permission_denied = true;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                ) || matches!(
+                    err.raw_os_error(),
+                    Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => {
+                if other_err.is_none() {
+                    other_err = Some(format!("bind {}:{} failed: {}", label, port, err));
+                }
+            }
+        }
+    }
+
+    if saw_permission_denied {
+        return PortLiveness::Unverifiable("permission denied during bind probe".to_string());
+    }
+    if let Some(msg) = other_err {
+        return PortLiveness::Unverifiable(msg);
+    }
+
+    if checked_any {
+        PortLiveness::Free
+    } else {
+        PortLiveness::Unverifiable("no supported IPv4/IPv6 address family available".to_string())
+    }
+}
+
+#[cfg(not(unix))]
 pub(crate) fn check_port_liveness(port: u16) -> PortLiveness {
     if port == 0 {
         return PortLiveness::Unverifiable("port 0 is invalid".to_string());
@@ -997,15 +1100,6 @@ pub(crate) fn check_port_liveness(port: u16) -> PortLiveness {
                 if matches!(
                     err.kind(),
                     std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
-                ) =>
-            {
-                continue;
-            }
-            #[cfg(unix)]
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
                 ) =>
             {
                 continue;

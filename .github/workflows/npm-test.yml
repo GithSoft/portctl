@@ -28,13 +28,13 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
-      - name: Download v2.2.0 release binaries
+      - name: Download v2.4.0 release binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          gh release download v2.2.0 \
+          gh release download v2.4.0 \
             --repo GithSoft/portctl \
             --dir dist \
             --pattern portctl-darwin-arm64 \
@@ -65,10 +65,10 @@ jobs:
             echo "Verified ${file}: ${actual}"
           }
 
-          verify_sha256 "dist/portctl-darwin-arm64" "a95aa6958b7b3ab6f28077dbb688686df3c937ef9bf550b05794d84727bcf14f"
-          verify_sha256 "dist/portctl-darwin-x86_64" "31d61c8259d57ba4bab7303d96ad9828417c12cc6eac3fd5f281a0c00e58ab57"
-          verify_sha256 "dist/portctl-linux-x86_64" "e564eb5a374cd28e552769ef5fe966fc3e0cc2f8309671c793ce40b995eb047f"
-          verify_sha256 "dist/portctl-windows-x86_64.exe" "3544bea64e19c1fb2d352eb6176496644a5e1167f4482d4120377bb8a2f40784"
+          verify_sha256 "dist/portctl-darwin-arm64" "64d4ee653b07505c793c03e4e46b13617e54fa0a84caf215d3366c5ed2e03e11"
+          verify_sha256 "dist/portctl-darwin-x86_64" "d42472c31d3b665034ebde12dfe16476a733b2d4cee2ff2341657931d69c329c"
+          verify_sha256 "dist/portctl-linux-x86_64" "3925182f349f70a130e450d97700c727482e6064809dd738434fb61bf8f419a9"
+          verify_sha256 "dist/portctl-windows-x86_64.exe" "15c94a09b4989d40721d32975106f0c161ae2522824db165ad139f56134502f8"
 
       - name: Stage, pack, and smoke-test npm package
         run: |
@@ -107,9 +107,9 @@ jobs:
           version_output="$(./node_modules/.bin/portctl --version | tr -d '\r')"
           echo "Installed portctl --version: ${version_output}"
           case "${version_output}" in
-            "portctl 2.2.0") ;;
+            "portctl 2.4.0") ;;
             *)
-              echo "Version mismatch: expected '2.2.0' in '${version_output}'." >&2
+              echo "Version mismatch: expected '2.4.0' in '${version_output}'." >&2
               exit 1
               ;;
           esac
