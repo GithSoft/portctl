@@ -1,10 +1,26 @@
 use colored::Colorize;
 use std::env;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use crate::allocator::PortAllocator;
 use crate::detector::detect_project_name;
 use crate::registry::PortRegistry;
+
+pub fn exit_status_to_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+
+    1
+}
 
 pub fn execute_with_port(
     registry: &PortRegistry,
@@ -49,5 +65,36 @@ pub fn execute_with_port(
         .wait()
         .map_err(|e| format!("Failed to wait for process '{}': {}", executable, e))?;
 
-    Ok(exit_status.code().unwrap_or(0))
+    Ok(exit_status_to_code(exit_status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_exit_status_to_code_normal_and_signal() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // Normal exit code 0
+        assert_eq!(exit_status_to_code(ExitStatus::from_raw(0)), 0);
+        // Normal exit code 42 (encoded in upper byte of wait status on Unix)
+        assert_eq!(exit_status_to_code(ExitStatus::from_raw(42 << 8)), 42);
+        // Terminated by SIGINT (2) -> 130
+        assert_eq!(exit_status_to_code(ExitStatus::from_raw(2)), 130);
+        // Terminated by SIGKILL (9) -> 137
+        assert_eq!(exit_status_to_code(ExitStatus::from_raw(9)), 137);
+        // Terminated by SIGTERM (15) -> 143
+        assert_eq!(exit_status_to_code(ExitStatus::from_raw(15)), 143);
+    }
+
+    #[test]
+    fn test_execute_with_port_empty_command_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry =
+            PortRegistry::with_dirs(tmp.path().join("registry"), tmp.path().join("config"));
+        let err = execute_with_port(&registry, Some("runner-empty"), &[]).unwrap_err();
+        assert!(err.contains("No command provided"));
+    }
 }

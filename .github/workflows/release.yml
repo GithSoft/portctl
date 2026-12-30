@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-release:
@@ -21,12 +21,12 @@ jobs:
             artifact_name: portctl
             raw_name: portctl-linux-x86_64
             asset_name: portctl-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
-          - os: macos-latest # Intel macOS cross-compiled on Apple Silicon
+          - os: macos-15-intel # Intel macOS (native)
             target: x86_64-apple-darwin
             artifact_name: portctl
             raw_name: portctl-darwin-x86_64
             asset_name: portctl-${{ github.ref_name }}-x86_64-apple-darwin.tar.gz
-          - os: macos-latest # Apple Silicon (M-series)
+          - os: macos-15-intel # Apple Silicon (M-series) cross-compiled on Intel macOS
             target: aarch64-apple-darwin
             artifact_name: portctl
             raw_name: portctl-darwin-arm64
@@ -46,35 +46,185 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package asset (Unix)
         if: matrix.os != 'windows-latest'
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+          RAW_NAME: ${{ matrix.raw_name }}
+          ASSET_NAME: ${{ matrix.asset_name }}
         run: |
-          cd target/${{ matrix.target }}/release
-          cp ${{ matrix.artifact_name }} ../../../${{ matrix.raw_name }}
-          tar -czf ../../../${{ matrix.asset_name }} ${{ matrix.artifact_name }}
+          set -euo pipefail
+          cd "target/${TARGET}/release"
+          cp "${ARTIFACT_NAME}" "../../../${RAW_NAME}"
+          tar -czf "../../../${ASSET_NAME}" "${ARTIFACT_NAME}"
           cd ../../..
-          shasum -a 256 ${{ matrix.asset_name }} > ${{ matrix.asset_name }}.sha256
+          shasum -a 256 "${ASSET_NAME}" > "${ASSET_NAME}.sha256"
 
       - name: Package asset (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+          RAW_NAME: ${{ matrix.raw_name }}
+          ASSET_NAME: ${{ matrix.asset_name }}
         run: |
-          cd target/${{ matrix.target }}/release
-          Copy-Item ${{ matrix.artifact_name }} -Destination ../../../${{ matrix.raw_name }}
-          Compress-Archive -Path ${{ matrix.artifact_name }} -DestinationPath ../../../${{ matrix.asset_name }}
-          cd ../../..
-          $hash = (Get-FileHash -Algorithm SHA256 ${{ matrix.asset_name }}).Hash.ToLower()
-          "$hash  ${{ matrix.asset_name }}" | Out-File -FilePath "${{ matrix.asset_name }}.sha256" -Encoding ascii
+          $ErrorActionPreference = 'Stop'
+          Push-Location "target/$env:TARGET/release"
+          Copy-Item $env:ARTIFACT_NAME -Destination "../../../$env:RAW_NAME"
+          Compress-Archive -Path $env:ARTIFACT_NAME -DestinationPath "../../../$env:ASSET_NAME" -Force
+          Pop-Location
+          $hash = (Get-FileHash -Algorithm SHA256 $env:ASSET_NAME).Hash.ToLower()
+          "$hash  $env:ASSET_NAME" | Out-File -FilePath "$env:ASSET_NAME.sha256" -Encoding ascii
 
-      - name: Upload Release Asset
-        uses: softprops/action-gh-release@v3
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: release-${{ matrix.target }}
+          path: |
             ${{ matrix.asset_name }}
             ${{ matrix.asset_name }}.sha256
             ${{ matrix.raw_name }}
-          draft: false
-          prerelease: false
-          generate_release_notes: true
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Validate tag and extract release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [[ "${REF_TYPE}" != "tag" ]]; then
+            echo "Expected a tag ref, got '${REF_TYPE}'." >&2
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag '${TAG}'." >&2
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag 'refs/tags/${TAG}' not found in repository." >&2
+            exit 1
+          fi
+
+          python3 - "${TAG}" CHANGELOG.md release-notes.md <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          tag, changelog_path, out_path = sys.argv[1:4]
+          version = tag[1:]
+          text = pathlib.Path(changelog_path).read_text(encoding="utf-8")
+
+          header_re = re.compile(
+              rf"^##\s+(?:\[v?{re.escape(version)}\]|v?{re.escape(version)})(?:\s|$)"
+          )
+          next_section_re = re.compile(r"^##\s")
+
+          lines = text.splitlines()
+          start = None
+          for idx, line in enumerate(lines):
+              if header_re.match(line):
+                  start = idx + 1
+                  break
+
+          if start is None:
+              sys.exit(f"Could not find CHANGELOG.md section for {tag} (version {version}).")
+
+          collected = []
+          for line in lines[start:]:
+              if next_section_re.match(line):
+                  break
+              collected.append(line)
+
+          notes = "\n".join(collected).strip()
+          if not notes:
+              sys.exit(f"CHANGELOG.md section for {tag} (version {version}) is empty.")
+
+          pathlib.Path(out_path).write_text(notes + "\n", encoding="utf-8")
+          PY
+
+          if [[ ! -s release-notes.md ]]; then
+            echo "Extracted release notes file is missing or empty." >&2
+            exit 1
+          fi
+
+      - name: Verify release assets and publish
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/portctl-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "dist/portctl-${TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256"
+            "dist/portctl-linux-x86_64"
+            "dist/portctl-${TAG}-x86_64-apple-darwin.tar.gz"
+            "dist/portctl-${TAG}-x86_64-apple-darwin.tar.gz.sha256"
+            "dist/portctl-darwin-x86_64"
+            "dist/portctl-${TAG}-aarch64-apple-darwin.tar.gz"
+            "dist/portctl-${TAG}-aarch64-apple-darwin.tar.gz.sha256"
+            "dist/portctl-darwin-arm64"
+            "dist/portctl-${TAG}-x86_64-pc-windows-msvc.zip"
+            "dist/portctl-${TAG}-x86_64-pc-windows-msvc.zip.sha256"
+            "dist/portctl-windows-x86_64.exe"
+          )
+
+          missing=0
+          for asset in "${ASSETS[@]}"; do
+            if [[ ! -f "${asset}" || ! -s "${asset}" ]]; then
+              echo "Missing or empty release asset: ${asset}" >&2
+              missing=1
+            fi
+          done
+          if [[ "${missing}" -ne 0 ]]; then
+            echo "Aborting release: one or more expected release assets are missing or empty." >&2
+            exit 1
+          fi
+
+          if [[ "${#ASSETS[@]}" -ne 12 ]]; then
+            echo "Expected 12 release assets, configured ${#ASSETS[@]}." >&2
+            exit 1
+          fi
+
+          actual_count="$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          if [[ "${actual_count}" -ne 12 ]]; then
+            echo "Expected exactly 12 files in dist/, found ${actual_count}." >&2
+            ls -la dist >&2
+            exit 1
+          fi
+
+          (
+            cd dist
+            for sha_file in *.sha256; do
+              tr -d '\r' < "${sha_file}" | shasum -a 256 -c -
+            done
+          )
+
+          if [[ ! -s release-notes.md ]]; then
+            echo "Release notes file is missing or empty." >&2
+            exit 1
+          fi
+
+          gh release create "${TAG}" "${ASSETS[@]}" \
+            --verify-tag \
+            --title "${TAG}" \
+            --notes-file release-notes.md

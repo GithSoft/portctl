@@ -3,7 +3,7 @@
   "type": "module",
   "version": "0.0.1",
   "scripts": {
-    "prebuild": "cp ../install.sh ./public/install.sh && cp ../install.ps1 ./public/install.ps1",
+    "prebuild": "cp ../install.sh ./public/install.sh && cp ../install.ps1 ./public/install.ps1 && node ./scripts/sync-docs.mjs",
     "dev": "astro dev",
     "start": "astro dev",
     "build": "astro build",
@@ -12,7 +12,12 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.42.7",
-    "astro": "^7.2.10",
+    "astro": "^7.5.4",
     "sharp": "^0.35.3"
+  },
+  "overrides": {
+    "css-select": "^7.0.0",
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2"
   }
 }

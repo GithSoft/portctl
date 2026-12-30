@@ -1,35 +1,31 @@
-# Contributing to portctl (Rust Edition) 🦀
+# Contributing to portctl
 
-Thank you for contributing to `portctl`! We welcome contributions to make local port management and edge ingress fast, robust, and universal.
+Use stable Rust. From the repository root, run the same checks as CI.
 
----
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
 
-## 🛠️ Development Setup
+## Testing local state
 
-1. **Prerequisites**: Install Rust 1.75+ via [rustup](https://rustup.rs).
-2. **Clone & Build**:
-   ```bash
-   git clone https://github.com/tackelua/portctl.git
-   cd portctl
-   cargo build
-   ```
-3. **Run Tests**:
-   ```bash
-   cargo test
-   ```
-4. **Install Locally**:
-   ```bash
-   cargo install --path .
-   ```
+Use a disposable home and config directory for CLI experiments. Set
+`PORTCTL_CONFIG_DIR`, `PORTCTL_REGISTRY_DIR` and `PORTCTL_TUNNEL_CONFIG`
+inside the fixture. Default paths can import a legacy registry from the home
+directory. Do not use a personal registry for concurrency tests.
 
----
+Use simulated process and tunnel commands for failure cases. Never send a
+signal to an unrelated listener or change live DNS during a test.
 
-## 📐 Architecture
+## Project layout
 
-- `src/main.rs`: CLI commands definition via `clap`.
-- `src/detector.rs`: Polyglot framework manifest auto-detector.
-- `src/registry.rs`: Partitioned JSON storage with atomic writes and advisory file locks.
-- `src/allocator.rs`: Port range conflict resolver.
-- `src/probe.rs`: Non-blocking socket probe and PID inspector.
-- `src/tunnel.rs`: Cloudflare Tunnel Ingress YAML generator with RFC 1123 validation.
-- `src/constants.rs`: XDG Base Directory path resolver and security guardrails.
+- `src/main.rs` defines the commands. Keep script output separate from diagnostics.
+- `src/registry.rs` and `src/allocator.rs` manage state and port selection.
+- `src/detector.rs` resolves a project name. `src/runner.rs` passes the port to a child.
+- `src/probe.rs`, `src/killer.rs` and `src/doctor.rs` inspect the local system.
+- `src/tunnel.rs` manages optional Cloudflare routes.
+
+Include a regression test with behavior changes. Update the CLI reference,
+[website](website/README.md) and [changelog](CHANGELOG.md) when commands change.

@@ -8,15 +8,15 @@ export default defineConfig({
 	integrations: [
 		starlight({
 			title: 'portctl',
-			description: 'Lightweight, zero-daemon, local-first Port Manager and automated Edge Ingress CLI in pure Rust.',
+			description: 'Assign and reuse local development ports across projects.',
 			social: [
-				{ icon: 'github', label: 'GitHub', href: 'https://github.com/tackelua/portctl' }
+				{ icon: 'github', label: 'GitHub', href: 'https://github.com/GithSoft/portctl' }
 			],
 			customCss: [
 				'./src/styles/custom.css'
 			],
 			editLink: {
-				baseUrl: 'https://github.com/tackelua/portctl/edit/main/website/'
+				baseUrl: 'https://github.com/GithSoft/portctl/edit/main/website/'
 			},
 			sidebar: [
 				{
@@ -29,17 +29,17 @@ export default defineConfig({
 				{
 					label: 'Core Guides',
 					items: [
-						{ label: 'Cloudflare Tunnel Ingress', slug: 'guides/cloudflare-tunnel' },
-						{ label: 'Process Hunter (Kill)', slug: 'guides/process-hunter' },
-						{ label: 'AI Coding Agents & MCP', slug: 'guides/ai-agent-mcp' },
+						{ label: 'Cloudflare Tunnel', slug: 'guides/cloudflare-tunnel' },
+						{ label: 'Inspect and stop listeners', slug: 'guides/process-hunter' },
+						{ label: 'Scripting and agents', slug: 'guides/ai-agent-mcp' },
 					],
 				},
 				{
 					label: 'Reference',
 					items: [
-						{ label: 'CLI Command Reference', slug: 'reference/cli-commands' },
-						{ label: 'Architecture & Locking', slug: 'reference/architecture' },
-						{ label: 'Master Roadmap', slug: 'reference/roadmap' },
+						{ label: 'CLI reference', slug: 'reference/cli-commands' },
+						{ label: 'Registry and project names', slug: 'reference/architecture' },
+						{ label: 'Roadmap', slug: 'reference/roadmap' },
 					],
 				},
 			],

@@ -1,18 +1,18 @@
 # portctl Windows standalone installer
-# https://github.com/tackelua/portctl
-# https://portctl.githsoft.com
+# https://github.com/GithSoft/portctl
+# https://portctl.pages.dev
 #
 # Usage (PowerShell):
-#   irm https://portctl.githsoft.com/install.ps1 | iex
+#   irm https://portctl.pages.dev/install.ps1 | iex
 #   or:
-#   irm https://raw.githubusercontent.com/tackelua/portctl/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/GithSoft/portctl/main/install.ps1 | iex
 #
 $ErrorActionPreference = "Stop"
 
 # Ensure TLS 1.2 is active for PowerShell 5.1
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$repo = "tackelua/portctl"
+$repo = "GithSoft/portctl"
 $tag = $env:PORTCTL_VERSION
 
 if (-not $tag) {
@@ -21,7 +21,7 @@ if (-not $tag) {
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing
         $tag = $release.tag_name
     } catch {
-        $tag = "v2.1.0"
+        $tag = "v2.2.0"
     }
 }
 
@@ -51,22 +51,37 @@ try {
     $zipPath = Join-Path $tempDir $archiveName
     Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
 
-    # Verify SHA256 Checksum
+    # Verify SHA256 Checksum (fail closed if missing, unreadable, or invalid)
     $checksumPath = Join-Path $tempDir "$archiveName.sha256"
-    try {
-        Invoke-WebRequest -Uri $checksumUrl -OutFile $checksumPath -UseBasicParsing -ErrorAction Stop
-        $expectedHash = ((Get-Content -Path $checksumPath -Raw) -split '\s+')[0].Trim().ToLower()
-        $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-        if ($expectedHash -and $expectedHash -ne $actualHash) {
-            throw "SHA256 checksum mismatch! Expected: $expectedHash, got: $actualHash"
-        }
-        Write-Host "==> Checksum verified." -ForegroundColor Cyan
-    } catch {
-        if ($_.Exception.Message -like "*SHA256 checksum mismatch*") {
-            throw $_
-        }
-        Write-Warning "Could not verify checksum: $_"
+    Invoke-WebRequest -Uri $checksumUrl -OutFile $checksumPath -UseBasicParsing -ErrorAction Stop
+
+    if (-not (Test-Path -Path $checksumPath -PathType Leaf)) {
+        throw "SHA256 checksum file is missing."
     }
+
+    $checksumContent = Get-Content -Path $checksumPath -Raw -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($checksumContent)) {
+        throw "SHA256 checksum file is empty."
+    }
+
+    $firstLine = ($checksumContent -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1).Trim()
+    $tokens = @($firstLine -split '\s+')
+    $expectedHash = if ($tokens.Count -ge 1) { $tokens[0].Trim().ToLower() } else { "" }
+    $expectedFile = if ($tokens.Count -ge 2) { ($tokens[1].Trim() -replace '^\*', '' -replace '^\./', '') } else { "" }
+
+    if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+        throw "Invalid SHA256 checksum format in $archiveName.sha256."
+    }
+
+    if ($expectedFile -and $expectedFile -ne $archiveName) {
+        throw "SHA256 checksum file target mismatch! Expected: $archiveName, got: $expectedFile"
+    }
+
+    $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+    if ($actualHash -notmatch '^[0-9a-f]{64}$' -or $expectedHash -ne $actualHash) {
+        throw "SHA256 checksum mismatch! Expected: $expectedHash, got: $actualHash"
+    }
+    Write-Host "==> Checksum verified." -ForegroundColor Cyan
 
     Expand-Archive -Path $zipPath -DestinationPath $tempDir -Force
 
@@ -75,7 +90,7 @@ try {
 
     # Add to persistent User PATH
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $paths = ($userPath -split ';') | Where-Object { $_ }
+    $paths = @(($userPath -split ';') | Where-Object { $_ })
     if ($paths -notcontains $installDir) {
         $newUserPath = ($paths + $installDir) -join ';'
         [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")

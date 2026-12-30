@@ -6,23 +6,17 @@ use std::env;
 use std::fs;
 use std::process;
 
-use portctl::allocator::PortAllocator;
+use portctl::allocator::{AllocationResult, PortAllocator};
 use portctl::detector::{detect_project_name, get_machine_node_id};
 use portctl::doctor::DoctorEngine;
 use portctl::killer::kill_target;
-use portctl::probe::{probe_port, wait_for_port};
+use portctl::probe::{probe_port, wait_for_port, SocketProbe};
 use portctl::registry::PortRegistry;
 use portctl::runner::execute_with_port;
-use portctl::tunnel::TunnelManager;
+use portctl::tunnel::{is_valid_rfc1123_domain, ExpectedAllocation, ExposeResult, TunnelManager};
 
 #[derive(Parser)]
-#[command(
-    name = "portctl",
-    author = "tackelua <tackelua@gmail.com>",
-    version = "2.1.0",
-    about = "Universal Port Manager & Automated Cloudflare Ingress CLI",
-    long_about = "Lightweight, zero-daemon, local-first Port Manager and automated Edge Ingress CLI written in Rust."
-)]
+#[command(name = "portctl", author, version, about, long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -41,6 +35,10 @@ enum Commands {
     Get {
         /// App or service name
         app_name: Option<String>,
+
+        /// Output results in JSON format
+        #[arg(long)]
+        json: bool,
     },
 
     /// Allocate a new port or register a fixed service
@@ -63,12 +61,20 @@ enum Commands {
         /// Description of the service
         #[arg(long)]
         desc: Option<String>,
+
+        /// Output results in JSON format
+        #[arg(long)]
+        json: bool,
     },
 
     /// Inspect socket status and process owning a port or app
     Check {
         /// Target port number or application name (defaults to current directory)
         target: Option<String>,
+
+        /// Output results in JSON format
+        #[arg(long)]
+        json: bool,
     },
 
     /// Expose an application to the Internet via Cloudflare Tunnel
@@ -195,13 +201,63 @@ enum Commands {
     Sync,
 }
 
+impl Commands {
+    fn wants_json(&self) -> bool {
+        match self {
+            Commands::List { json }
+            | Commands::Get { json, .. }
+            | Commands::Assign { json, .. }
+            | Commands::Check { json, .. }
+            | Commands::Rename { json, .. }
+            | Commands::Delete { json, .. }
+            | Commands::Doctor { json, .. }
+            | Commands::Wait { json, .. } => *json,
+            Commands::Expose { .. }
+            | Commands::Unexpose { .. }
+            | Commands::Kill { .. }
+            | Commands::Completion { .. }
+            | Commands::Env { .. }
+            | Commands::Run { .. }
+            | Commands::Sync => false,
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
+
+    if let Commands::Completion { shell } = cli.command {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let bin_name = cmd.get_name().to_string();
+        clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+        return;
+    }
+
+    let wants_json = cli.command.wants_json();
     let registry = PortRegistry::new();
+    let initial_merged = match registry.try_get_all_merged() {
+        Ok(items) => items,
+        Err(e) => {
+            if wants_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "error",
+                        "error": e
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("{} {}", "Error:".bold().red(), e);
+            }
+            process::exit(1);
+        }
+    };
 
     match cli.command {
         Commands::List { json } => {
-            let all = registry.get_all_merged();
+            let all = initial_merged;
             let node_id = get_machine_node_id();
 
             if json {
@@ -257,18 +313,36 @@ fn main() {
             println!("{}\n", table);
         }
 
-        Commands::Get { app_name } => {
+        Commands::Get { app_name, json } => {
             let cwd = env::current_dir().unwrap_or_default();
             let target_name = app_name.unwrap_or_else(|| detect_project_name(&cwd));
 
             if let Some(entry) = registry.find_by_name(&target_name) {
-                println!("{}", entry.port);
+                if json {
+                    if let Ok(serialized) = serde_json::to_string_pretty(&entry) {
+                        println!("{}", serialized);
+                    }
+                } else {
+                    println!("{}", entry.port);
+                }
             } else {
-                eprintln!(
-                    "{} No port configuration found for '{}'. Run 'portctl assign' to allocate one.",
-                    "Error:".bold().red(),
+                let err_msg = format!(
+                    "No port configuration found for '{}'. Run 'portctl assign' to allocate one.",
                     target_name
                 );
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "error",
+                            "app_name": target_name,
+                            "error": err_msg
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    eprintln!("{} {}", "Error:".bold().red(), err_msg);
+                }
                 process::exit(1);
             }
         }
@@ -279,21 +353,149 @@ fn main() {
             scope,
             domain,
             desc,
+            json,
         } => {
             let cwd = env::current_dir().unwrap_or_default();
             let target_name = app_name.unwrap_or_else(|| detect_project_name(&cwd));
+
+            if let Some(ref d) = domain {
+                if !is_valid_rfc1123_domain(d) {
+                    let err_msg = format!("Domain '{}' is invalid according to RFC 1123.", d);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "error",
+                                "app_name": target_name,
+                                "error": err_msg
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        eprintln!(
+                            "{} {}",
+                            "❌ Tunnel configuration failed:".bold().red(),
+                            err_msg
+                        );
+                    }
+                    process::exit(1);
+                }
+            }
 
             let allocator = PortAllocator::new(&registry);
             match allocator.allocate(
                 &target_name,
                 fixed,
                 Some(&scope),
-                domain.as_deref(),
+                None,
                 desc.as_deref(),
                 None,
             ) {
                 Ok(result) => {
-                    if result.is_new {
+                    if let Some(ref d) = domain {
+                        if !json {
+                            if result.is_new {
+                                println!(
+                                    "✅ Successfully allocated for '{}': Port {}",
+                                    target_name.cyan(),
+                                    result.port.to_string().bold().green()
+                                );
+                            } else {
+                                println!(
+                                    "ℹ️ '{}' already assigned: Port {}",
+                                    target_name.cyan(),
+                                    result.port.to_string().bold().green()
+                                );
+                            }
+                            println!("Configuring Cloudflare Tunnel for {}...", d);
+                        }
+
+                        let tunnel = TunnelManager::new(&registry);
+                        let expected = ExpectedAllocation::from_entry(&result.entry);
+                        match tunnel.expose_expected(&target_name, d, false, &expected) {
+                            Ok(expose_res) => {
+                                if json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&build_assign_exposed_json(
+                                            &result,
+                                            d,
+                                            &expose_res,
+                                        ))
+                                        .unwrap()
+                                    );
+                                } else {
+                                    println!("✅ Successfully exposed!");
+                                    println!("   Public URL  : {}", expose_res.url.bold().blue());
+                                    println!(
+                                        "   Local Target: http://localhost:{}",
+                                        expose_res.port
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let partial_change = if result.is_new {
+                                    format!(
+                                        "allocated port {} for '{}' in registry",
+                                        result.port, target_name
+                                    )
+                                } else {
+                                    format!(
+                                        "kept existing port {} for '{}' in registry",
+                                        result.port, target_name
+                                    )
+                                };
+                                let full_err = if result.is_new {
+                                    format!(
+                                        "Port {} was allocated for '{}' in registry, but Cloudflare Tunnel setup for '{}' failed: {}",
+                                        result.port, target_name, d, e
+                                    )
+                                } else {
+                                    format!(
+                                        "Existing port {} for '{}' was kept in registry, but Cloudflare Tunnel setup for '{}' failed: {}",
+                                        result.port, target_name, d, e
+                                    )
+                                };
+                                if json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "status": "error",
+                                            "name": result.entry.name,
+                                            "port": result.port,
+                                            "is_new": result.is_new,
+                                            "scope": result.entry.scope,
+                                            "tunnel": result.entry.tunnel,
+                                            "partial_changes": [partial_change],
+                                            "error": full_err
+                                        }))
+                                        .unwrap()
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "{} {}",
+                                        "❌ Tunnel configuration failed:".bold().red(),
+                                        full_err
+                                    );
+                                }
+                                process::exit(1);
+                            }
+                        }
+                    } else if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "success",
+                                "name": result.entry.name,
+                                "port": result.port,
+                                "is_new": result.is_new,
+                                "scope": result.entry.scope,
+                                "tunnel": result.entry.tunnel,
+                                "description": result.entry.description
+                            }))
+                            .unwrap()
+                        );
+                    } else if result.is_new {
                         println!(
                             "✅ Successfully allocated for '{}': Port {}",
                             target_name.cyan(),
@@ -306,23 +508,27 @@ fn main() {
                             result.port.to_string().bold().green()
                         );
                     }
-
-                    if let Some(ref d) = domain {
-                        println!("Configuring Cloudflare Tunnel for {}...", d);
-                        let tunnel = TunnelManager::new(&registry);
-                        if let Err(e) = tunnel.expose(&target_name, d, false) {
-                            eprintln!("{} {}", "Warning: Failed to configure tunnel:".yellow(), e);
-                        }
-                    }
                 }
                 Err(e) => {
-                    eprintln!("{} {}", "❌ Port allocation failed:".bold().red(), e);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "error",
+                                "app_name": target_name,
+                                "error": e
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        eprintln!("{} {}", "❌ Port allocation failed:".bold().red(), e);
+                    }
                     process::exit(1);
                 }
             }
         }
 
-        Commands::Check { target } => {
+        Commands::Check { target, json } => {
             let cwd = env::current_dir().unwrap_or_default();
             let (port, target_name) = match target {
                 None => {
@@ -343,20 +549,52 @@ fn main() {
             let port = match port {
                 Some(p) => p,
                 None => {
-                    eprintln!(
-                        "{} Target '{}' not found in port registry.",
-                        "Error:".bold().red(),
-                        target_name.unwrap_or_else(|| "unknown".to_string())
-                    );
+                    let missing_target = target_name.unwrap_or_else(|| "unknown".to_string());
+                    let err_msg =
+                        format!("Target '{}' not found in port registry.", missing_target);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "error",
+                                "target": missing_target,
+                                "error": err_msg
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        eprintln!("{} {}", "Error:".bold().red(), err_msg);
+                    }
                     process::exit(1);
                 }
             };
+
+            let entry = registry.find_by_port(port);
+            let probe = probe_port(port);
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "port": port,
+                        "registered": entry.is_some(),
+                        "registry": entry,
+                        "is_listening": probe.is_listening,
+                        "pid": probe.pid,
+                        "command": probe.command,
+                        "user": probe.user,
+                        "listeners": probe.listeners
+                    }))
+                    .unwrap()
+                );
+                return;
+            }
 
             println!(
                 "\n🔍 Socket Inspection for Port {}:",
                 port.to_string().bold().yellow()
             );
-            if let Some(entry) = registry.find_by_port(port) {
+            if let Some(entry) = entry {
                 println!(
                     "- Registry: Claimed by '{}' (Scope: {})",
                     entry.name.cyan(),
@@ -366,21 +604,11 @@ fn main() {
                 println!("- Registry: Not registered.");
             }
 
-            let probe = probe_port(port);
             if probe.is_listening {
                 println!("- Status: {}", "LISTENING".bold().green());
-                println!(
-                    "  • Process: {}",
-                    probe.command.unwrap_or_else(|| "?".to_string())
-                );
-                println!(
-                    "  • PID:     {}",
-                    probe.pid.unwrap_or_else(|| "?".to_string())
-                );
-                println!(
-                    "  • User:    {}",
-                    probe.user.unwrap_or_else(|| "?".to_string())
-                );
+                for line in format_probe_listeners(&probe) {
+                    println!("{}", line);
+                }
             } else {
                 println!(
                     "- Status: {}",
@@ -521,13 +749,6 @@ fn main() {
                         item.name.cyan(),
                         item.port.to_string().yellow()
                     );
-                    if let Some(t) = item.tunnel {
-                        println!(
-                            "   {} Associated tunnel domain was: {}. Run 'portctl unexpose' if cloudflared config needs cleanup.",
-                            "ℹ️".blue(),
-                            t.blue()
-                        );
-                    }
                 }
             }
             Ok(None) => {
@@ -567,10 +788,18 @@ fn main() {
         Commands::Doctor { fix, json } => {
             let engine = DoctorEngine::new(&registry);
             let report = engine.diagnose(fix);
+            let has_failed_repair = fix
+                && report
+                    .issues
+                    .iter()
+                    .any(|i| i.severity == "ERROR" && !i.fixed);
 
             if json {
                 if let Ok(serialized) = serde_json::to_string_pretty(&report) {
                     println!("{}", serialized);
+                }
+                if has_failed_repair {
+                    process::exit(1);
                 }
                 return;
             }
@@ -595,7 +824,11 @@ fn main() {
                     let fix_status = if issue.fixed {
                         " [REPAIRED]".green().bold()
                     } else if issue.fixable {
-                        " (Run 'portctl doctor --fix' to repair)".dimmed()
+                        if fix {
+                            " [REPAIR FAILED]".red().bold()
+                        } else {
+                            " (Run 'portctl doctor --fix' to repair)".dimmed()
+                        }
                     } else {
                         "".normal()
                     };
@@ -620,6 +853,10 @@ fn main() {
                 );
             }
             println!();
+
+            if has_failed_repair {
+                process::exit(1);
+            }
         }
 
         Commands::Wait {
@@ -713,15 +950,37 @@ fn main() {
                 }
                 Err(e) => {
                     if json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": "timeout",
-                                "port": port,
-                                "mode": mode,
-                                "error": e.to_string()
-                            })
-                        );
+                        match &e {
+                            portctl::probe::WaitError::Timeout {
+                                port: err_port,
+                                timeout_secs,
+                                elapsed_ms,
+                            } => {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "status": "timeout",
+                                        "port": err_port,
+                                        "mode": mode,
+                                        "ready": false,
+                                        "timeout_secs": timeout_secs,
+                                        "elapsed_ms": elapsed_ms,
+                                        "error": e.to_string()
+                                    })
+                                );
+                            }
+                            portctl::probe::WaitError::InvalidMode(_) => {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "status": "error",
+                                        "port": port,
+                                        "mode": mode,
+                                        "error": e.to_string()
+                                    })
+                                );
+                            }
+                        }
                     } else {
                         eprintln!("{} {}", "✗".red().bold(), e);
                     }
@@ -730,11 +989,8 @@ fn main() {
             }
         }
 
-        Commands::Completion { shell } => {
-            use clap::CommandFactory;
-            let mut cmd = Cli::command();
-            let bin_name = cmd.get_name().to_string();
-            clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+        Commands::Completion { .. } => {
+            unreachable!("completion handled before registry initialization");
         }
 
         Commands::Env { write, export } => {
@@ -768,10 +1024,19 @@ fn main() {
                 let env_filename = if is_next { ".env.local" } else { ".env" };
                 let env_path = cwd.join(env_filename);
 
-                let mut content = if env_path.exists() {
-                    fs::read_to_string(&env_path).unwrap_or_default()
-                } else {
-                    String::new()
+                let mut content = match fs::symlink_metadata(&env_path) {
+                    Ok(_) => match fs::read_to_string(&env_path) {
+                        Ok(existing) => existing,
+                        Err(e) => {
+                            eprintln!("Failed to read existing {}: {}", env_filename, e);
+                            process::exit(1);
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => {
+                        eprintln!("Failed to inspect {}: {}", env_filename, e);
+                        process::exit(1);
+                    }
                 };
 
                 let port_re = regex::Regex::new(r"(?m)^PORT=.*").unwrap();
@@ -817,5 +1082,160 @@ fn main() {
             }
             println!("✅ Successfully synchronized registry and ports.json");
         }
+    }
+}
+
+fn build_assign_exposed_json(
+    result: &AllocationResult,
+    domain: &str,
+    expose_res: &ExposeResult,
+) -> serde_json::Value {
+    serde_json::json!({
+        "status": "success",
+        "name": result.entry.name,
+        "port": expose_res.port,
+        "is_new": result.is_new,
+        "scope": result.entry.scope,
+        "tunnel": domain,
+        "url": expose_res.url,
+        "description": result.entry.description
+    })
+}
+
+fn non_empty_or_unknown(val: &str) -> &str {
+    if val.trim().is_empty() {
+        "?"
+    } else {
+        val
+    }
+}
+
+fn format_probe_listeners(probe: &SocketProbe) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !probe.listeners.is_empty() {
+        if probe.listeners.len() == 1 {
+            let listener = &probe.listeners[0];
+            lines.push(format!(
+                "  • Process: {}",
+                non_empty_or_unknown(&listener.command)
+            ));
+            lines.push(format!(
+                "  • PID:     {}",
+                non_empty_or_unknown(&listener.pid)
+            ));
+            lines.push(format!(
+                "  • User:    {}",
+                non_empty_or_unknown(&listener.user)
+            ));
+            if !listener.address.trim().is_empty() {
+                lines.push(format!("  • Address: {}", listener.address));
+            }
+        } else {
+            lines.push(format!("  • Listeners ({}):", probe.listeners.len()));
+            for (idx, listener) in probe.listeners.iter().enumerate() {
+                lines.push(format!("    [{}]", idx + 1));
+                lines.push(format!(
+                    "      • Process: {}",
+                    non_empty_or_unknown(&listener.command)
+                ));
+                lines.push(format!(
+                    "      • PID:     {}",
+                    non_empty_or_unknown(&listener.pid)
+                ));
+                lines.push(format!(
+                    "      • User:    {}",
+                    non_empty_or_unknown(&listener.user)
+                ));
+                if !listener.address.trim().is_empty() {
+                    lines.push(format!("      • Address: {}", listener.address));
+                }
+            }
+        }
+    } else {
+        lines.push(format!(
+            "  • Process: {}",
+            probe.command.as_deref().unwrap_or("?")
+        ));
+        lines.push(format!(
+            "  • PID:     {}",
+            probe.pid.as_deref().unwrap_or("?")
+        ));
+        lines.push(format!(
+            "  • User:    {}",
+            probe.user.as_deref().unwrap_or("?")
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portctl::probe::Listener;
+
+    #[test]
+    fn test_format_probe_listeners_shows_all_listeners() {
+        let probe = SocketProbe {
+            is_listening: true,
+            pid: None,
+            command: None,
+            user: None,
+            listeners: vec![
+                Listener {
+                    pid: "101".to_string(),
+                    command: "node".to_string(),
+                    user: "alice".to_string(),
+                    address: "127.0.0.1:4000".to_string(),
+                },
+                Listener {
+                    pid: "202".to_string(),
+                    command: "python3".to_string(),
+                    user: "bob".to_string(),
+                    address: "[::1]:4000".to_string(),
+                },
+            ],
+        };
+
+        let rendered = format_probe_listeners(&probe).join("\n");
+        assert!(rendered.contains("Listeners (2):"));
+        assert!(rendered.contains("node"));
+        assert!(rendered.contains("101"));
+        assert!(rendered.contains("alice"));
+        assert!(rendered.contains("127.0.0.1:4000"));
+        assert!(rendered.contains("python3"));
+        assert!(rendered.contains("202"));
+        assert!(rendered.contains("bob"));
+        assert!(rendered.contains("[::1]:4000"));
+    }
+
+    #[test]
+    fn test_build_assign_exposed_json_uses_exposed_port() {
+        let result = AllocationResult {
+            port: 4510,
+            is_new: true,
+            entry: portctl::registry::MergedPortItem {
+                name: "demo-app".to_string(),
+                port: 4510,
+                scope: "canonical-global".to_string(),
+                entry_type: "custom".to_string(),
+                tunnel: None,
+                repo: "Local Only".to_string(),
+                description: "demo".to_string(),
+            },
+        };
+        let expose_res = ExposeResult {
+            url: "https://demo.example.com".to_string(),
+            port: 4599,
+        };
+
+        let payload = build_assign_exposed_json(&result, "demo.example.com", &expose_res);
+        assert_eq!(payload["status"], "success");
+        assert_eq!(payload["name"], "demo-app");
+        assert_eq!(payload["port"], 4599);
+        assert_eq!(payload["is_new"], true);
+        assert_eq!(payload["scope"], "canonical-global");
+        assert_eq!(payload["tunnel"], "demo.example.com");
+        assert_eq!(payload["url"], "https://demo.example.com");
+        assert_eq!(payload["description"], "demo");
     }
 }

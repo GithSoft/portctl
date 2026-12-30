@@ -1,131 +1,85 @@
 ---
-title: CLI Command Reference
-description: Complete command-line flag and argument reference for portctl.
+title: CLI reference
+description: Look up local ports, run commands, check readiness and manage registrations.
 ---
 
-`portctl` commands and options cheat sheet.
+Use `portctl --help` to list commands and `portctl <command> --help` for flags.
+This page covers v2.2.0. The v2.1.0 release lacks `wait`,
+`rename` and `delete`.
 
-## Global Flags
+## Assign and look up ports
 
-| Flag | Description |
-| :--- | :--- |
-| `-h, --help` | Print help information |
-| `-V, --version` | Print version information |
-| `--json` | Output response in structured JSON format |
+| Command | Behavior |
+| --- | --- |
+| `portctl assign [name]` | Allocate a port or reuse a saved mapping |
+| `portctl get [name]` | Print the assigned number, failing if unknown |
+| `portctl list [--json]` | List registrations. The text table includes socket status |
+| `portctl sync` | Write the merged registry to the local compatibility file |
 
----
+v2.2.0 adds `--json` to `assign`, `get` and `check`.
+Use the exit status to distinguish success from failure. On success, `get`
+returns a registration object and `assign` includes an `is_new` flag.
+The `check` result includes a `listeners` array.
 
-## Commands
+Without a name, `assign` and `get` use the [current project](/reference/architecture/).
+Use `--fixed` with `--scope local` to record a machine service.
 
-### `portctl list`
-Lists all assigned ports and real-time listening socket statuses.
-
-```bash
-portctl list [--json]
+```sh
+portctl assign api
+portctl assign redis --fixed 6379 --scope local --desc "Local cache"
+portctl get api
 ```
 
-### `portctl get [app]`
-Resolves the deterministic port assigned to a project. If `[app]` is omitted, automatically detects from `package.json`, `Cargo.toml`, etc.
+The `--domain` option on `assign` attempts public exposure. Leave it out
+for local development.
 
-```bash
-portctl get [app]
+## Run a server
+
+```sh
+portctl run -- npm start
+portctl env -e
+portctl env -w
 ```
 
-### `portctl run -- <command...>`
-Executes any arbitrary command with `$PORT` injected into the environment.
+`run` starts the command with `PORT` set. The command must read the variable.
+`env -e` prints a shell export. `env -w` writes `PORT` in the working directory's
+`.env` or `.env.local` when a Next.js configuration is detected.
+Both commands can allocate a port on first use.
 
-```bash
-portctl run -- npm run dev
-portctl run -- uvicorn main:app --port $PORT
+## Inspect and wait
+
+```sh
+portctl check api
+portctl check 4001
+portctl wait api -t 15
+portctl wait api -m http --path /health -t 20 -i 250 --json
 ```
 
-### `portctl check [target]`
-Probes socket status and retrieves process ownership (PID, process name, memory RSS).
+`check` and `wait` accept a name, a port or the current project by default.
+`wait` probes IPv4 loopback. It defaults to TCP, a 30-second timeout
+and a 250 ms polling interval. HTTP mode sends GET to `/` unless you set
+`--path`. Responses in the 200–399 range count as ready.
 
-```bash
-portctl check           # Check current project
-portctl check 3000      # Check specific port
-portctl check my-app    # Check by service name
-```
+See [listener safety](/guides/process-hunter/) before using `portctl kill <target>`.
 
-### `portctl assign <app>`
-Registers an application with fixed or auto-incremented port allocations.
+## Maintain the registry
 
-```bash
-portctl assign redis -f 6379 -s local --desc "Redis Cache Server"
-portctl assign web-frontend -d frontend.example.com
-```
+| Command | Behavior |
+| --- | --- |
+| `portctl rename old new [--json]` | Change the registry key and keep the port |
+| `portctl delete name [--json]` | Remove the mapping. Alias available as `remove` |
+| `portctl doctor [--json]` | Inspect local state and permissions |
+| `portctl doctor --fix` | Attempt permission repairs and refresh the export |
+| `portctl completion zsh` | Print a completion script |
 
-### `portctl kill <target>`
-Terminates processes occupying a socket using progressive SIGTERM -> SIGKILL escalation.
+`rename` and `delete` apply to project mappings. They leave fixed services
+created with `--fixed --scope local` in place. A rename keeps project metadata
+intact, so automatic lookup can still use the old package name. Removing a
+mapping leaves processes running. Run `portctl unexpose name` before deleting
+a mapping with a tunnel.
 
-```bash
-portctl kill 3000
-portctl kill web-frontend
-portctl kill 5432 --force   # Override protected infrastructure port guardrail
-```
+## Optional public access
 
-### `portctl rename <old_name> <new_name>`
-Renames a registered application while preserving its exact allocated port, ingress tunnel, and metadata.
-
-```bash
-portctl rename word-frequency-app wordradar
-portctl rename legacy-api modern-api --json
-```
-
-### `portctl delete <app> (alias: remove)`
-Unregisters an application from the port registry and releases its port back to the allocation pool.
-
-```bash
-portctl delete old-service
-portctl remove retired-worker --json
-```
-
-### `portctl wait [target]`
-Blocks script execution until a port or application service is listening and ready.
-
-```bash
-portctl wait 3000                       # Wait for port 3000 (TCP default)
-portctl wait web-api -m http -t 15      # Wait for HTTP 2xx/3xx on web-api port within 15s
-portctl wait --path /health --json      # Probe custom HTTP path with JSON output
-```
-
-### `portctl expose <app>`
-Automates Cloudflare Tunnel ingress configuration and daemon reload.
-
-```bash
-portctl expose my-app -d myapp.example.com
-```
-
-### `portctl unexpose <app>`
-Revokes Cloudflare Tunnel ingress routes and reloads the daemon.
-
-```bash
-portctl unexpose my-app
-```
-
-### `portctl doctor`
-Performs system health audit on permissions, lockfiles, and dangling ingress rules.
-
-```bash
-portctl doctor          # Audit only
-portctl doctor --fix    # Automatically repair anomalies
-portctl doctor --json   # Machine-readable report
-```
-
-### `portctl env`
-Generates `.env` variables or shell export statements.
-
-```bash
-portctl env -w          # Write PORT into .env or .env.local
-portctl env -e          # Output 'export PORT=...'
-```
-
-### `portctl completion <shell>`
-Generates shell autocompletion script.
-
-```bash
-portctl completion zsh
-portctl completion bash
-portctl completion fish
-```
+`portctl expose api -d api.example.com` adds a route.
+`portctl unexpose api` removes the ingress rule. Read the
+[Cloudflare guide](/guides/cloudflare-tunnel/) before changing public access.

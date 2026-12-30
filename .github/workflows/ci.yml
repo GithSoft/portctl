@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel]
 
     steps:
     - uses: actions/checkout@v7
@@ -34,6 +34,9 @@ jobs:
 
     - name: Run Tests
       run: cargo test --verbose
+
+    - name: Offline installer contract tests
+      run: sh tests/install_sh_test.sh
 
     - name: Build Release Binary
       run: cargo build --release --verbose
