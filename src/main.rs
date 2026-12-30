@@ -6,14 +6,14 @@ use std::env;
 use std::fs;
 use std::process;
 
-use portctl::allocator::PortAllocator;
+use portctl::allocator::{AllocationResult, PortAllocator};
 use portctl::detector::{detect_project_name, get_machine_node_id};
 use portctl::doctor::DoctorEngine;
 use portctl::killer::kill_target;
 use portctl::probe::{probe_port, wait_for_port, SocketProbe};
 use portctl::registry::PortRegistry;
 use portctl::runner::execute_with_port;
-use portctl::tunnel::{is_valid_rfc1123_domain, TunnelManager};
+use portctl::tunnel::{is_valid_rfc1123_domain, ExpectedAllocation, ExposeResult, TunnelManager};
 
 #[derive(Parser)]
 #[command(name = "portctl", author, version, about, long_about = None)]
@@ -411,21 +411,17 @@ fn main() {
                         }
 
                         let tunnel = TunnelManager::new(&registry);
-                        match tunnel.expose(&target_name, d, false) {
+                        let expected = ExpectedAllocation::from_entry(&result.entry);
+                        match tunnel.expose_expected(&target_name, d, false, &expected) {
                             Ok(expose_res) => {
                                 if json {
                                     println!(
                                         "{}",
-                                        serde_json::to_string_pretty(&serde_json::json!({
-                                            "status": "success",
-                                            "name": result.entry.name,
-                                            "port": result.port,
-                                            "is_new": result.is_new,
-                                            "scope": result.entry.scope,
-                                            "tunnel": d,
-                                            "url": expose_res.url,
-                                            "description": result.entry.description
-                                        }))
+                                        serde_json::to_string_pretty(&build_assign_exposed_json(
+                                            &result,
+                                            d,
+                                            &expose_res,
+                                        ))
                                         .unwrap()
                                     );
                                 } else {
@@ -1089,6 +1085,23 @@ fn main() {
     }
 }
 
+fn build_assign_exposed_json(
+    result: &AllocationResult,
+    domain: &str,
+    expose_res: &ExposeResult,
+) -> serde_json::Value {
+    serde_json::json!({
+        "status": "success",
+        "name": result.entry.name,
+        "port": expose_res.port,
+        "is_new": result.is_new,
+        "scope": result.entry.scope,
+        "tunnel": domain,
+        "url": expose_res.url,
+        "description": result.entry.description
+    })
+}
+
 fn non_empty_or_unknown(val: &str) -> &str {
     if val.trim().is_empty() {
         "?"
@@ -1193,5 +1206,36 @@ mod tests {
         assert!(rendered.contains("202"));
         assert!(rendered.contains("bob"));
         assert!(rendered.contains("[::1]:4000"));
+    }
+
+    #[test]
+    fn test_build_assign_exposed_json_uses_exposed_port() {
+        let result = AllocationResult {
+            port: 4510,
+            is_new: true,
+            entry: portctl::registry::MergedPortItem {
+                name: "demo-app".to_string(),
+                port: 4510,
+                scope: "canonical-global".to_string(),
+                entry_type: "custom".to_string(),
+                tunnel: None,
+                repo: "Local Only".to_string(),
+                description: "demo".to_string(),
+            },
+        };
+        let expose_res = ExposeResult {
+            url: "https://demo.example.com".to_string(),
+            port: 4599,
+        };
+
+        let payload = build_assign_exposed_json(&result, "demo.example.com", &expose_res);
+        assert_eq!(payload["status"], "success");
+        assert_eq!(payload["name"], "demo-app");
+        assert_eq!(payload["port"], 4599);
+        assert_eq!(payload["is_new"], true);
+        assert_eq!(payload["scope"], "canonical-global");
+        assert_eq!(payload["tunnel"], "demo.example.com");
+        assert_eq!(payload["url"], "https://demo.example.com");
+        assert_eq!(payload["description"], "demo");
     }
 }

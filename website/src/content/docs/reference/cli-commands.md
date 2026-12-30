@@ -72,8 +72,11 @@ See [listener safety](/guides/process-hunter/) before using `portctl kill <targe
 | `portctl doctor --fix` | Attempt permission repairs and refresh the export |
 | `portctl completion zsh` | Print a completion script |
 
-A registry rename does not edit project metadata. An automatic lookup can
-still use the old package name. Removing a mapping leaves processes running. Unexpose a registered tunnel before deleting its mapping.
+`rename` and `delete` apply to project mappings. They leave fixed services
+created with `--fixed --scope local` in place. A rename keeps project metadata
+intact, so automatic lookup can still use the old package name. Removing a
+mapping leaves processes running. Run `portctl unexpose name` before deleting
+a mapping with a tunnel.
 
 ## Optional public access
 

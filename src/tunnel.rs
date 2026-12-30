@@ -22,6 +22,71 @@ pub struct ExposeResult {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedAllocation<'a> {
+    pub name: &'a str,
+    pub port: u16,
+    pub scope: &'a str,
+    pub description: &'a str,
+}
+
+impl<'a> ExpectedAllocation<'a> {
+    pub fn from_entry(entry: &'a MergedPortItem) -> Self {
+        Self {
+            name: &entry.name,
+            port: entry.port,
+            scope: &entry.scope,
+            description: &entry.description,
+        }
+    }
+}
+
+struct ExposeOptions<'a> {
+    app_name: &'a str,
+    domain: &'a str,
+    force: bool,
+    expected: Option<ExpectedAllocation<'a>>,
+}
+
+fn validate_expected_allocation(
+    current: &MergedPortItem,
+    expected: &ExpectedAllocation<'_>,
+) -> Result<(), String> {
+    let mut diffs = Vec::new();
+    if current.name != expected.name {
+        diffs.push(format!(
+            "name (expected '{}', found '{}')",
+            expected.name, current.name
+        ));
+    }
+    if current.port != expected.port {
+        diffs.push(format!(
+            "port (expected {}, found {})",
+            expected.port, current.port
+        ));
+    }
+    if current.scope != expected.scope {
+        diffs.push(format!(
+            "scope (expected '{}', found '{}')",
+            expected.scope, current.scope
+        ));
+    }
+    if current.description != expected.description {
+        diffs.push(format!(
+            "description (expected '{}', found '{}')",
+            expected.description, current.description
+        ));
+    }
+    if !diffs.is_empty() {
+        return Err(format!(
+            "Registry allocation for '{}' changed before expose: mismatched {} (no changes were applied)",
+            expected.name,
+            diffs.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct UnexposeResult {
     pub app_name: String,
@@ -819,6 +884,28 @@ impl<'a> TunnelManager<'a> {
         )
     }
 
+    pub fn expose_expected(
+        &self,
+        app_name: &str,
+        domain: &str,
+        force: bool,
+        expected: &ExpectedAllocation<'_>,
+    ) -> Result<ExposeResult, String> {
+        let tunnel_config_path = get_tunnel_config_path();
+        let system_config_path = PathBuf::from(get_system_tunnel_config_path());
+        self.expose_with_options(
+            ExposeOptions {
+                app_name,
+                domain,
+                force,
+                expected: Some(*expected),
+            },
+            &tunnel_config_path,
+            &system_config_path,
+            &SystemCommandRunner,
+        )
+    }
+
     fn expose_with(
         &self,
         app_name: &str,
@@ -828,6 +915,33 @@ impl<'a> TunnelManager<'a> {
         system_config_path: &Path,
         runner: &dyn CommandRunner,
     ) -> Result<ExposeResult, String> {
+        self.expose_with_options(
+            ExposeOptions {
+                app_name,
+                domain,
+                force,
+                expected: None,
+            },
+            tunnel_config_path,
+            system_config_path,
+            runner,
+        )
+    }
+
+    fn expose_with_options(
+        &self,
+        options: ExposeOptions<'_>,
+        tunnel_config_path: &Path,
+        system_config_path: &Path,
+        runner: &dyn CommandRunner,
+    ) -> Result<ExposeResult, String> {
+        let ExposeOptions {
+            app_name,
+            domain,
+            force,
+            expected,
+        } = options;
+
         // 1. Validate RFC 1123 domain
         if !is_valid_rfc1123_domain(domain) {
             return Err(format!(
@@ -848,11 +962,30 @@ impl<'a> TunnelManager<'a> {
                 .find(|item| item.name == app_name)
                 .cloned()
                 .ok_or_else(|| {
-                    format!(
-                        "Application '{}' is not registered. Run 'portctl assign' first.",
-                        app_name
-                    )
+                    if let Some(expected) = expected {
+                        if expected.name != app_name {
+                            format!(
+                                "Registry allocation for '{}' changed before expose: mismatched name (expected '{}', requested '{}') and '{}' is not registered (no changes were applied)",
+                                expected.name, expected.name, app_name, app_name
+                            )
+                        } else {
+                            format!(
+                                "Registry allocation for '{}' changed before expose: application '{}' is not registered (expected port {}, scope '{}', description '{}') (no changes were applied)",
+                                expected.name, app_name, expected.port, expected.scope, expected.description
+                            )
+                        }
+                    } else {
+                        format!(
+                            "Application '{}' is not registered. Run 'portctl assign' first.",
+                            app_name
+                        )
+                    }
                 })?;
+
+            // 2b. Verify expected allocation identity under exclusive lock before any mutations
+            if let Some(expected) = expected {
+                validate_expected_allocation(&entry, &expected)?;
+            }
 
             // 3. Fail closed on unsupported registry scopes before any side effects
             let target =
@@ -3764,5 +3897,216 @@ mod tests {
                 .as_deref(),
             Some("exposed.example.com")
         );
+    }
+
+    #[test]
+    fn test_expose_expected_guard_rejects_reassignment_between_allocate_and_expose() {
+        use crate::allocator::PortAllocator;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry =
+            PortRegistry::with_dirs(tmp.path().join("registry"), tmp.path().join("config"));
+        let allocator = PortAllocator::new(&registry);
+        let tm = TunnelManager::new(&registry);
+
+        let local_cfg = tmp.path().join("local-config.yml");
+        let sys_cfg = tmp.path().join("system-config.yml");
+        let initial_yaml = "tunnel: test-tunnel-id\ningress:\n  - service: http_status:404\n";
+        fs::write(&local_cfg, initial_yaml).unwrap();
+        fs::write(&sys_cfg, initial_yaml).unwrap();
+
+        let alloc = allocator
+            .allocate(
+                "race-app",
+                Some(4510),
+                Some("global"),
+                None,
+                Some("original desc"),
+                Some("https://example.com/race-app.git"),
+            )
+            .unwrap();
+        let expected = ExpectedAllocation::from_entry(&alloc.entry);
+
+        // 1. Reassigned to a different port between allocate and expose -> fail before mutations
+        registry.delete_app("race-app").unwrap();
+        allocator
+            .allocate(
+                "race-app",
+                Some(4511),
+                Some("global"),
+                None,
+                Some("original desc"),
+                Some("https://example.com/race-app.git"),
+            )
+            .unwrap();
+        let port_runner = MockRunner::new(vec![]);
+        let port_err = tm
+            .expose_with_options(
+                ExposeOptions {
+                    app_name: "race-app",
+                    domain: "race.example.com",
+                    force: false,
+                    expected: Some(expected),
+                },
+                &local_cfg,
+                &sys_cfg,
+                &port_runner,
+            )
+            .unwrap_err();
+        assert!(port_err.contains("changed before expose"));
+        assert!(port_err.contains("port (expected 4510, found 4511)"));
+        assert!(port_err.contains("no changes were applied"));
+        assert!(port_runner.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), initial_yaml);
+        assert_eq!(fs::read_to_string(&sys_cfg).unwrap(), initial_yaml);
+        assert!(registry.find_by_name("race-app").unwrap().tunnel.is_none());
+
+        // 2. Reassigned to a different scope -> fail before mutations
+        registry.delete_app("race-app").unwrap();
+        allocator
+            .allocate(
+                "race-app",
+                Some(4510),
+                Some("local"),
+                None,
+                Some("original desc"),
+                Some("https://example.com/race-app.git"),
+            )
+            .unwrap();
+        let scope_runner = MockRunner::new(vec![]);
+        let scope_err = tm
+            .expose_with_options(
+                ExposeOptions {
+                    app_name: "race-app",
+                    domain: "race.example.com",
+                    force: false,
+                    expected: Some(expected),
+                },
+                &local_cfg,
+                &sys_cfg,
+                &scope_runner,
+            )
+            .unwrap_err();
+        assert!(scope_err.contains("scope"));
+        assert!(scope_err.contains("no changes were applied"));
+        assert!(scope_runner.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), initial_yaml);
+        assert!(registry.find_by_name("race-app").unwrap().tunnel.is_none());
+
+        // Clear fixed local service created in step 2 (delete_app does not remove fixed services)
+        registry
+            .save_fixed_services(&FixedServicesFile::default())
+            .unwrap();
+
+        // 3. Reassigned with a different description -> fail before mutations
+        registry.delete_app("race-app").unwrap();
+        allocator
+            .allocate(
+                "race-app",
+                Some(4510),
+                Some("global"),
+                None,
+                Some("mutated desc"),
+                Some("https://example.com/race-app.git"),
+            )
+            .unwrap();
+        let desc_runner = MockRunner::new(vec![]);
+        let desc_err = tm
+            .expose_with_options(
+                ExposeOptions {
+                    app_name: "race-app",
+                    domain: "race.example.com",
+                    force: false,
+                    expected: Some(expected),
+                },
+                &local_cfg,
+                &sys_cfg,
+                &desc_runner,
+            )
+            .unwrap_err();
+        assert!(desc_err.contains("description"));
+        assert!(desc_err.contains("no changes were applied"));
+        assert!(desc_runner.calls().is_empty());
+        assert_eq!(fs::read_to_string(&local_cfg).unwrap(), initial_yaml);
+        assert!(registry.find_by_name("race-app").unwrap().tunnel.is_none());
+
+        // 4. Mismatched expected name -> fail before mutations
+        let name_runner = MockRunner::new(vec![]);
+        let name_err = tm
+            .expose_with_options(
+                ExposeOptions {
+                    app_name: "race-app",
+                    domain: "race.example.com",
+                    force: false,
+                    expected: Some(ExpectedAllocation {
+                        name: "other-app",
+                        ..expected
+                    }),
+                },
+                &local_cfg,
+                &sys_cfg,
+                &name_runner,
+            )
+            .unwrap_err();
+        assert!(name_err.contains("name (expected 'other-app', found 'race-app')"));
+        assert!(name_err.contains("no changes were applied"));
+        assert!(name_runner.calls().is_empty());
+
+        // 5. Deleted between allocate and expose -> fail before mutations
+        registry.delete_app("race-app").unwrap();
+        let deleted_runner = MockRunner::new(vec![]);
+        let deleted_err = tm
+            .expose_with_options(
+                ExposeOptions {
+                    app_name: "race-app",
+                    domain: "race.example.com",
+                    force: false,
+                    expected: Some(expected),
+                },
+                &local_cfg,
+                &sys_cfg,
+                &deleted_runner,
+            )
+            .unwrap_err();
+        assert!(deleted_err.contains("changed before expose"));
+        assert!(deleted_err.contains("is not registered"));
+        assert!(deleted_err.contains("no changes were applied"));
+        assert!(deleted_runner.calls().is_empty());
+
+        // 6. Matching allocation succeeds and exposes the verified port
+        allocator
+            .allocate(
+                "race-app",
+                Some(4510),
+                Some("global"),
+                None,
+                Some("original desc"),
+                Some("https://example.com/race-app.git"),
+            )
+            .unwrap();
+        let ok_runner =
+            MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        let res = tm
+            .expose_with_options(
+                ExposeOptions {
+                    app_name: "race-app",
+                    domain: "race.example.com",
+                    force: false,
+                    expected: Some(expected),
+                },
+                &local_cfg,
+                &sys_cfg,
+                &ok_runner,
+            )
+            .unwrap();
+        assert_eq!(res.url, "https://race.example.com");
+        assert_eq!(res.port, 4510);
+        assert_eq!(
+            registry.find_by_name("race-app").unwrap().tunnel.as_deref(),
+            Some("race.example.com")
+        );
+        let yaml_after = fs::read_to_string(&local_cfg).unwrap();
+        assert!(yaml_after.contains("race.example.com"));
+        assert!(yaml_after.contains("http://localhost:4510"));
     }
 }

@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.2.0] - 2026-12-29
+## [2.2.0] - 2026-12-30
 
 ### Added
 
@@ -17,6 +17,11 @@
 - Prevent deletion of exposed mappings until their routes have been removed.
 - Use a shared registry lock. Stop earlier portctl writers before upgrading.
 - Require archive checksum verification in the shell and PowerShell installers.
+- Verify that the Unix binary runs before installation and restore the previous
+  binary if the installed copy fails to start.
+- Reject symlinked tunnel configurations. Updating a system configuration
+  requires permission to replace the file in its directory.
+- Stop `assign --domain` if the assignment changes before tunnel setup.
 
 ## [2.1.0] - 2026-10-25
 

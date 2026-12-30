@@ -101,7 +101,39 @@ main() {
         exit 1
     fi
 
+    STAGE_DIR=""
+    INSTALL_PENDING=0
+    HAD_PREVIOUS=0
+    ELEVATED=0
+
+    install_cmd() {
+        if [ "$ELEVATED" -eq 1 ]; then
+            sudo "$@"
+        else
+            "$@"
+        fi
+    }
+
+    rollback_install() {
+        if [ "$INSTALL_PENDING" -eq 1 ]; then
+            if [ "$HAD_PREVIOUS" -eq 1 ]; then
+                install_cmd mv -f "$STAGE_DIR/previous" "$DEST" || return 1
+            else
+                install_cmd rm -f "$DEST" || return 1
+            fi
+            INSTALL_PENDING=0
+        fi
+    }
+
     cleanup() {
+        if [ "$INSTALL_PENDING" -eq 1 ] && ! rollback_install; then
+            log_error "Rollback failed. Previous binary (if any) retained in $STAGE_DIR."
+            STAGE_DIR=""
+        fi
+        if [ -n "$STAGE_DIR" ]; then
+            install_cmd rm -f "$STAGE_DIR/portctl" "$STAGE_DIR/previous" || true
+            install_cmd rmdir "$STAGE_DIR" || true
+        fi
         if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
             rm -rf "$TMP_DIR"
         fi
@@ -174,6 +206,11 @@ main() {
     fi
 
     chmod +x portctl
+    # Verify the extracted executable as the invoking user before touching the install path.
+    if ! VERSION_OUTPUT=$(./portctl --version 2>&1); then
+        log_error "Downloaded portctl cannot run: $VERSION_OUTPUT"
+        exit 1
+    fi
 
     # 5. Determine Target Directory
     if [ -n "$PORTCTL_INSTALL_DIR" ]; then
@@ -188,30 +225,46 @@ main() {
         INSTALL_DIR="/usr/local/bin"
     fi
 
-    # 6. Install Binary
-    if [ -w "$INSTALL_DIR" ]; then
-        mkdir -p "$INSTALL_DIR"
-        cp portctl "$INSTALL_DIR/portctl"
-        chmod 755 "$INSTALL_DIR/portctl"
-    else
+    # 6. Stage binary beside the target, retain previous file for rollback.
+    if [ ! -w "$INSTALL_DIR" ]; then
         log_info "Elevated permissions required to install to $INSTALL_DIR:"
         if command -v sudo >/dev/null 2>&1; then
-            sudo mkdir -p "$INSTALL_DIR"
-            sudo cp portctl "$INSTALL_DIR/portctl"
-            sudo chmod 755 "$INSTALL_DIR/portctl"
+            ELEVATED=1
         else
             log_error "Cannot write to $INSTALL_DIR and sudo is not available. Set PORTCTL_INSTALL_DIR to a writable directory."
             exit 1
         fi
     fi
-
-    # 7. Verify Installation
-    if [ -x "$INSTALL_DIR/portctl" ]; then
-        VERSION_OUTPUT=$("$INSTALL_DIR/portctl" --version 2>&1 || true)
-        log_success "portctl successfully installed to $INSTALL_DIR/portctl ($VERSION_OUTPUT)!"
-    else
-        log_success "portctl binary placed in $INSTALL_DIR/portctl."
+    install_cmd mkdir -p "$INSTALL_DIR"
+    DEST="$INSTALL_DIR/portctl"
+    if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+        if [ ! -f "$DEST" ]; then
+            log_error "Install target is not a regular binary: $DEST"
+            exit 1
+        fi
+        HAD_PREVIOUS=1
     fi
+    STAGE_DIR=$(install_cmd mktemp -d "$INSTALL_DIR/.portctl-install.XXXXXX")
+    install_cmd chmod 755 "$STAGE_DIR"
+    install_cmd cp portctl "$STAGE_DIR/portctl"
+    install_cmd chmod 755 "$STAGE_DIR/portctl"
+    if [ "$HAD_PREVIOUS" -eq 1 ]; then
+        install_cmd cp -pP "$DEST" "$STAGE_DIR/previous"
+    fi
+    INSTALL_PENDING=1
+    install_cmd mv -f "$STAGE_DIR/portctl" "$DEST"
+
+    # 7. Verify the actual installed path as the invoking user (never sudo).
+    if [ ! -x "$DEST" ]; then
+        log_error "Installed portctl is not executable: $DEST"
+        exit 1
+    fi
+    if ! VERSION_OUTPUT=$("$DEST" --version 2>&1); then
+        log_error "Installed portctl cannot run: $VERSION_OUTPUT"
+        exit 1
+    fi
+    INSTALL_PENDING=0
+    log_success "portctl successfully installed to $DEST ($VERSION_OUTPUT)!"
 
     # Check if INSTALL_DIR is in PATH
     case ":$PATH:" in
