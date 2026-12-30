@@ -22,7 +22,12 @@ ingress:
 
 The CLI checks `PORTCTL_TUNNEL_CONFIG`, then `~/.cloudflared/config.yml`,
 then `/etc/cloudflared/config.yml`. Back up the selected file and check
-which file the service uses. A system configuration may also be updated.
+which file the service uses. Symbolic links are rejected. Use a regular file. The
+CLI needs permission to create a lock file and replace the YAML in its
+directory. If a separate system configuration exists, the CLI also needs
+permission to replace it safely. For an administrator-managed file, coordinate
+updates with the administrator before changing routes. Do not make the
+directory world-writable.
 
 ## Add a route
 
