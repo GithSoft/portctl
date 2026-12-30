@@ -769,11 +769,16 @@ struct OsProcessBackend;
 impl OsProcessBackend {
     fn inspect_with_sysinfo(pid: u32) -> Option<ProcessProbe> {
         let sys_pid = sysinfo::Pid::from_u32(pid);
-        let mut system = sysinfo::System::new();
-        let refresh = sysinfo::ProcessRefreshKind::new()
+        let mut system = sysinfo::System::new().ok()?;
+        let refresh = sysinfo::ProcessRefreshKind::nothing()
             .with_exe(sysinfo::UpdateKind::Always)
             .with_user(sysinfo::UpdateKind::Always);
-        if !system.refresh_process_specifics(sys_pid, refresh) {
+        if system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[sys_pid]),
+            true,
+            refresh,
+        ) == 0
+        {
             return None;
         }
         let process = system.process(sys_pid)?;
@@ -788,7 +793,7 @@ impl OsProcessBackend {
             0 => None,
             ts => Some(ts),
         };
-        let process_name = process.name().to_string();
+        let process_name = process.name().to_string_lossy().into_owned();
         let exe_path = process
             .exe()
             .filter(|p| !p.as_os_str().is_empty())
@@ -921,7 +926,8 @@ impl ProcessBackend for OsProcessBackend {
         // group leader (created via `process_group(0)`), preventing orphaned
         // grandchildren (e.g. `npm run dev` -> `node`).
         let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
-        let target = if pgid == pid as libc::pid_t {
+        let own_pgid = unsafe { libc::getpgrp() };
+        let target = if pgid == pid as libc::pid_t && pgid != own_pgid {
             -(pid as libc::pid_t)
         } else {
             pid as libc::pid_t
@@ -1209,7 +1215,7 @@ impl ServiceRuntime {
         })?;
         #[cfg(unix)]
         {
-            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let _ = lock_file.set_permissions(fs::Permissions::from_mode(0o600));
         }
 
         let mut rw_lock = fd_lock::RwLock::new(lock_file);
@@ -2064,7 +2070,11 @@ impl<B: ProcessBackend> ServiceRuntimeCore<B> {
     fn rollback_launched_children(&self, launched: &mut Vec<LaunchedChild>) -> Vec<String> {
         let mut errors = Vec::new();
         let poll = self.effective_poll_interval();
+        let mut pending: Vec<LaunchedChild> = Vec::new();
+        let mut signaled_any = false;
 
+        // Phase 1: check already-exited children and send SIGTERM to all verified
+        // running rolled-back children first so they share one stop_grace deadline.
         for mut entry in launched.drain(..).rev() {
             match entry.child.try_wait() {
                 Ok(Some(_)) => continue,
@@ -2075,8 +2085,6 @@ impl<B: ProcessBackend> ServiceRuntimeCore<B> {
                 }
             }
 
-            // If we have a verified recorded identity, attempt graceful termination
-            // first after revalidating identity, then force-kill the owned Child handle.
             if let Some(ref recorded) = entry.identity {
                 let dummy_state = PersistedState {
                     schema_version: STATE_SCHEMA_VERSION,
@@ -2099,34 +2107,44 @@ impl<B: ProcessBackend> ServiceRuntimeCore<B> {
                     let _ = self
                         .backend
                         .send_signal(recorded.pid, TerminationSignal::Term);
-                    let deadline = Instant::now() + self.options.stop_grace;
-                    let mut exited = false;
-                    loop {
-                        match entry.child.try_wait() {
-                            Ok(Some(_)) => {
-                                exited = true;
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                errors.push(format!("{}: {}", entry.service_id, e));
-                                exited = true;
-                                break;
-                            }
-                        }
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let remaining = deadline.saturating_duration_since(now);
-                        self.backend.sleep(poll.min(remaining));
-                    }
-                    if exited {
-                        continue;
-                    }
+                    signaled_any = true;
+                    pending.push(entry);
+                    continue;
                 }
             }
 
+            if let Err(e) = entry.child.kill_and_reap() {
+                errors.push(format!("{}: {}", entry.service_id, e));
+            }
+        }
+
+        // Phase 2: share a single stop_grace deadline across all SIGTERM'd children.
+        if signaled_any && !pending.is_empty() {
+            let deadline = Instant::now() + self.options.stop_grace;
+            loop {
+                let mut still_running = Vec::with_capacity(pending.len());
+                for mut entry in pending.drain(..) {
+                    match entry.child.try_wait() {
+                        Ok(Some(_)) => {}
+                        Ok(None) => still_running.push(entry),
+                        Err(e) => errors.push(format!("{}: {}", entry.service_id, e)),
+                    }
+                }
+                pending = still_running;
+                if pending.is_empty() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                self.backend.sleep(poll.min(remaining));
+            }
+        }
+
+        // Phase 3: force-kill and reap any remaining children that ignored SIGTERM.
+        for mut entry in pending {
             if let Err(e) = entry.child.kill_and_reap() {
                 errors.push(format!("{}: {}", entry.service_id, e));
             }

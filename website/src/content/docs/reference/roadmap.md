@@ -12,27 +12,29 @@ readiness checks, rename and delete, and JSON output for common commands.
 Concurrent assignments share a registry lock. Invalid state and failed writes
 return errors. The CLI refuses to stop an ambiguous listener.
 
-## 2.3 · Git worktrees
+## 2.3 & 2.4 · Git worktrees and service groups (shipped)
 
-The [worktree milestone](https://github.com/GithSoft/portctl/issues/28) ships
-with 2.4. Linked checkouts get separate ports. Switching branches in place
-keeps the mapping. Use `--shared` to access the primary mapping.
-Preview stale entries with `portctl worktree cleanup` before applying changes.
-Cleanup never stops a process.
+[v2.4.0](https://github.com/GithSoft/portctl/releases/tag/v2.4.0) shipped both
+milestones together:
 
-## 2.4 · Service groups
-
-Declare a [group of services](https://github.com/GithSoft/portctl/issues/29)
-in `portctl.toml`. Start the group, inspect assigned ports and restart one
-service without moving the others. Keep logs and process state local.
+- **Git worktrees ([#28](https://github.com/GithSoft/portctl/issues/28)):**
+  Linked checkouts get separate ports (`<name>@wt-<id>`). Switching branches in
+  place keeps the mapping. Use `--shared` to access the primary mapping.
+  Preview stale entries with `portctl worktree cleanup` before applying changes.
+  Cleanup never stops a process.
+- **Service groups ([#29](https://github.com/GithSoft/portctl/issues/29)):**
+  Declare a group of services in `portctl.toml`. Start the group, inspect
+  assigned ports, read bounded logs, and restart one service without moving
+  the others. Keep logs and process state local.
 
 ## Integrations
 
 - Cloudflare Tunnel checks cover command order, restart failures and retries
   with simulated macOS launchd and Linux systemd commands.
-- [MCP evaluation](https://github.com/GithSoft/portctl/issues/30) · Use the CLI
-  with structured output for now. Revisit a local adapter when a client needs
-  scoped access without a shell.
+- **MCP evaluation ([#30](https://github.com/GithSoft/portctl/issues/30)):**
+  Decision recorded in `docs/mcp-decision.md` — keep the CLI with structured
+  `--json` output for now and revisit a local adapter only if a non-shell
+  client needs scoped access.
 
 Hosted dashboards, additional tunnel providers and an HTTPS proxy are outside
 the current plan.

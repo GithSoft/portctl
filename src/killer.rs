@@ -67,10 +67,15 @@ impl ProcessControl for OsProcessControl {
         }
 
         let sys_pid = sysinfo::Pid::from_u32(pid as u32);
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().ok()?;
         let refresh =
-            sysinfo::ProcessRefreshKind::new().with_user(sysinfo::UpdateKind::OnlyIfNotSet);
-        if !system.refresh_process_specifics(sys_pid, refresh) {
+            sysinfo::ProcessRefreshKind::nothing().with_user(sysinfo::UpdateKind::OnlyIfNotSet);
+        if system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[sys_pid]),
+            true,
+            refresh,
+        ) == 0
+        {
             return None;
         }
 
@@ -79,16 +84,15 @@ impl ProcessControl for OsProcessControl {
             return None;
         }
 
-        let command = process.name().to_string();
+        let command = process.name().to_string_lossy().into_owned();
         let start_time = match process.start_time() {
             0 => None,
             ts => Some(ts),
         };
         let user = if let Some(uid) = process.user_id() {
-            let users = sysinfo::Users::new_with_refreshed_list();
-            users
-                .get_user_by_id(uid)
-                .map(|u| u.name().to_string())
+            sysinfo::Users::new_with_refreshed_list()
+                .ok()
+                .and_then(|users| users.get_user_by_id(uid).map(|u| u.name().to_string()))
                 .unwrap_or_else(|| uid.to_string())
         } else {
             String::new()
