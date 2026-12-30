@@ -391,10 +391,10 @@ mod unix_tests {
         let service_lit = serde_json::to_string(service_name).expect("encode service name");
         let port_env_lit = serde_json::to_string(port_env).expect("encode port_env");
         let script = format!(
-            r#"import http.server
-import json
+            r#"import json
 import os
 import signal
+import socket
 import sys
 
 SERVICE = {service_lit}
@@ -416,34 +416,43 @@ port = int(os.environ[PORT_ENV])
 tag = os.environ.get("SERVICE_TAG", "")
 cwd_name = os.path.basename(os.getcwd())
 
-class ReusableHTTPServer(http.server.HTTPServer):
-    allow_reuse_address = True
+body = json.dumps({{
+    "service": SERVICE,
+    "port": port,
+    "pid": os.getpid(),
+    "cwd": cwd_name,
+    "tag": tag,
+}}).encode("utf-8")
+response = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"Content-Type: application/json\r\n"
+    + f"Content-Length: {{len(body)}}\r\n".encode("ascii")
+    + b"Connection: close\r\n\r\n"
+    + body
+)
 
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        payload = json.dumps({{
-            "service": SERVICE,
-            "port": port,
-            "pid": os.getpid(),
-            "cwd": cwd_name,
-            "tag": tag,
-        }}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format, *args):
-        return
-
-server = ReusableHTTPServer(("127.0.0.1", port), Handler)
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", port))
+sock.listen(64)
 print(
     f"BOOT service={{SERVICE}} port={{port}} pid={{os.getpid()}} cwd={{cwd_name}} tag={{tag}}",
     flush=True,
 )
-server.serve_forever()
+
+while True:
+    conn, _ = sock.accept()
+    try:
+        conn.settimeout(2.0)
+        try:
+            conn.recv(4096)
+        except OSError:
+            pass
+        conn.sendall(response)
+    except OSError:
+        pass
+    finally:
+        conn.close()
 "#
         );
         fs::write(path, script).expect("write synthetic Python HTTP server fixture");
