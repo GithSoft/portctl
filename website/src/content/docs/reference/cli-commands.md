@@ -4,8 +4,7 @@ description: Look up local ports, run commands, check readiness and manage regis
 ---
 
 Use `portctl --help` to list commands and `portctl <command> --help` for flags.
-This page covers v2.2.0. The v2.1.0 release lacks `wait`,
-`rename` and `delete`.
+This page covers v2.4.0. Run `portctl --version` to check your installation.
 
 ## Assign and look up ports
 
@@ -66,17 +65,77 @@ See [listener safety](/guides/process-hunter/) before using `portctl kill <targe
 
 | Command | Behavior |
 | --- | --- |
-| `portctl rename old new [--json]` | Change the registry key and keep the port |
-| `portctl delete name [--json]` | Remove the mapping. Alias available as `remove` |
+| `portctl rename old new [--shared] [--json]` | Change the registry key and keep the port |
+| `portctl delete name [--shared] [--json]` | Remove the mapping. Alias available as `remove` |
+| `portctl worktree info [--shared] [--worktree-offset N] [--range START-END] [--json]` | Show Git worktree identity, effective key, and port namespace |
+| `portctl worktree cleanup [--apply] [--json]` | Preview stale linked-worktree entries, or remove verified stale ones with `--apply` |
 | `portctl doctor [--json]` | Inspect local state and permissions |
 | `portctl doctor --fix` | Attempt permission repairs and refresh the export |
 | `portctl completion zsh` | Print a completion script |
 
 `rename` and `delete` apply to project mappings. They leave fixed services
-created with `--fixed --scope local` in place. A rename keeps project metadata
-intact, so automatic lookup can still use the old package name. Removing a
-mapping leaves processes running. Run `portctl unexpose name` before deleting
-a mapping with a tunnel.
+created with `--fixed --scope local` in place. A rename keeps project and
+worktree metadata intact, so automatic lookup can still use the old package
+name. Removing a mapping leaves processes running. Run `portctl unexpose name`
+before deleting a mapping with a tunnel.
+
+## Git worktree isolation
+
+Inside a linked Git worktree, name-based commands automatically scope plain
+names as `<name>@wt-<id>` and derive an isolated namespace slot (default offset
+`100`, range `4100–4999`, slot size `10`). Primary checkouts and non-Git
+directories keep their unscoped names.
+
+| Option / env var | Effect |
+| --- | --- |
+| `--shared` / `PORTCTL_SHARED=1` | Opt out and resolve the unscoped shared key/range |
+| `--worktree-offset <N>` / `PORTCTL_WORKTREE_OFFSET` | Shift the linked-worktree namespace start |
+| `--range <START-END>` / `PORTCTL_PORT_RANGE` | Strictly override the allocation range (below `--fixed`) |
+| `PORTCTL_WORKTREE_RANGE_SIZE` | Preferred slot size per linked worktree (default `10`) |
+
+```sh
+portctl worktree info --json
+portctl assign api --worktree-offset 1000
+portctl run --shared -- npm start
+portctl worktree cleanup          # preview only
+portctl worktree cleanup --apply  # remove verified stale entries
+```
+
+`worktree cleanup` defaults to a read-only preview. With `--apply`, it locks
+the registry, re-evaluates candidates, never stops any process, and keeps
+active, live, tunnel-exposed, locked, and unverifiable entries.
+
+## Multi-service projects
+
+Declare a group of local services in `portctl.toml` in the project directory:
+
+```toml
+project = "demo"
+
+[services.api]
+command = ["node", "server.js"]
+cwd = "api"
+port_env = "API_PORT"
+preferred_port = 4001
+
+[services.web]
+command = ["npm", "run", "dev"]
+```
+
+| Command | Behavior |
+| --- | --- |
+| `portctl project assign [services...] [--json]` | Atomically allocate or reuse ports for declared services |
+| `portctl project start [services...] [--json]` | Validate manifest, allocate ports, and start foreground services |
+| `portctl project stop [services...] [--json]` | Verify OS process identity and stop managed services |
+| `portctl project restart [services...] [--json]` | Restart selected services while preserving ports and other services |
+| `portctl project status [services...] [--json]` | Read-only inspection of ports, running state, and PIDs |
+| `portctl project ports [services...] [--json]` | Read-only map of assigned `service -> port` values |
+| `portctl project logs <service> [-n LINES] [--bytes N] [--json]` | Read bounded trailing local logs for one service |
+
+All `project` subcommands accept `-f, --file <path>` and `--shared` (plus
+`--worktree-offset` and `--range` on `assign`, `start`, and `restart`).
+Invalid manifests fail before any port is allocated or any command executes.
+Failed group launches roll back newly started processes and new port mappings.
 
 ## Optional public access
 

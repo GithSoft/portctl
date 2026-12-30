@@ -175,6 +175,7 @@ fn test_env_write_control_valid_and_missing_files() {
     .unwrap();
 
     env.cmd()
+        .current_dir(&project_dir)
         .args(["assign", "valid-env-app", "-f", "4713"])
         .assert()
         .success();
@@ -280,6 +281,7 @@ fn test_doctor_fix_never_reports_failed_chmod_as_fixed() {
             tunnel: None,
             repo: None,
             description: None,
+            worktree: None,
         },
     );
     registry.save_canonical_apps(&apps).unwrap();
@@ -380,6 +382,7 @@ fn test_cli_doctor_fix_failed_chmod_immutable_file_exits_nonzero() {
             tunnel: None,
             repo: None,
             description: None,
+            worktree: None,
         },
     );
     registry.save_canonical_apps(&apps).unwrap();
@@ -444,6 +447,7 @@ fn test_doctor_fix_preserves_existing_behavior_for_other_diagnostic_issues() {
             tunnel: None,
             repo: Some(missing_repo.to_string_lossy().to_string()),
             description: None,
+            worktree: None,
         },
     );
     registry.save_canonical_apps(&apps).unwrap();

@@ -1,48 +1,38 @@
 ---
 title: Roadmap
-description: Release checks and plans for worktrees and multi-service projects.
+description: Local port management, Git worktrees, service groups and integrations.
 ---
 
-The goal is to run several local projects on one machine with predictable TCP ports.
-A developer should be able to stop a server, restart it tomorrow and use the same
-address. Scripts should be able to look up that address and wait for a response.
+Use [release notes](https://github.com/GithSoft/portctl/releases) to check which features your installation supports.
 
-## 2.2 · Local port management
+## 2.2 · Local ports
 
-[v2.2.0](https://github.com/GithSoft/portctl/releases/tag/v2.2.0) includes
-`wait`, `rename` and `delete`. The same binaries ship in
-[`@githsoft/portctl`](https://www.npmjs.com/package/@githsoft/portctl).
-Release checks cover the following behavior.
+[v2.2.0](https://github.com/GithSoft/portctl/releases/tag/v2.2.0) added TCP and HTTP
+readiness checks, rename and delete, and JSON output for common commands.
+Concurrent assignments share a registry lock. Invalid state and failed writes
+return errors. The CLI refuses to stop an ambiguous listener.
 
-- Start 20 concurrent assignments for distinct names in an empty registry.
-  All 20 mappings must survive with distinct ports. Repeating one name must reuse its port.
-- Preserve unreadable or malformed state and report failed writes.
-- Identify listeners by address and process. Refuse an ambiguous stop.
-- Report failures during tunnel setup and explain what may already have changed.
-- Cover machine-readable output and the quickstart with repeatable checks.
+## 2.3 · Git worktrees
 
-## 2.3 · Separate worktrees
+The [worktree milestone](https://github.com/GithSoft/portctl/issues/28) ships
+with 2.4. Linked checkouts get separate ports. Switching branches in place
+keeps the mapping. Use `--shared` to access the primary mapping.
+Preview stale entries with `portctl worktree cleanup` before applying changes.
+Cleanup never stops a process.
 
-Give a [linked Git worktree](https://github.com/GithSoft/portctl/issues/28)
-its own assignment while preserving the primary checkout's
-existing port. Keep the assignment stable across branch switches in the same worktree.
-Preview stale entries before removing them. Never stop a process during cleanup.
+## 2.4 · Service groups
 
-## 2.4 · Multiple services per project
+Declare a [group of services](https://github.com/GithSoft/portctl/issues/29)
+in `portctl.toml`. Start the group, inspect assigned ports and restart one
+service without moving the others. Keep logs and process state local.
 
-Design an optional [`portctl.toml`](https://github.com/GithSoft/portctl/issues/29)
-for service names, preferred ports and environment
-variable names. A checkout should be able to request a web port and an API port
-together. If either fails, preserve the previous group. Keep machine-specific state
-out of version control.
+## Integrations
 
-## Later · Integrations
+- Cloudflare Tunnel checks cover command order, restart failures and retries
+  with simulated macOS launchd and Linux systemd commands.
+- [MCP evaluation](https://github.com/GithSoft/portctl/issues/30) · Use the CLI
+  with structured output for now. Revisit a local adapter when a client needs
+  scoped access without a shell.
 
-Test the Cloudflare workflow across supported service managers. Consider an
-[MCP adapter](https://github.com/GithSoft/portctl/issues/30) if users need
-capabilities beyond shell commands and structured output.
-A hosted dashboard, additional tunnel providers and an HTTPS proxy are outside
+Hosted dashboards, additional tunnel providers and an HTTPS proxy are outside
 the current plan.
-
-These milestones describe intended scope. Check `portctl --help` and the
-[release notes](https://github.com/GithSoft/portctl/releases) for shipped behavior.

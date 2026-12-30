@@ -1583,6 +1583,134 @@ mod tests {
         fn calls(&self) -> Vec<(String, Vec<String>)> {
             self.calls.lock().unwrap().clone()
         }
+
+        fn assert_expose_calls(&self, sys_cfg: &Path, tunnel_id: &str, domain: &str) {
+            let calls = self.calls();
+            let expected_len = if cfg!(any(target_os = "macos", target_os = "linux")) {
+                4
+            } else {
+                3
+            };
+            assert_eq!(
+                calls.len(),
+                expected_len,
+                "unexpected expose call sequence: {:?}",
+                calls
+            );
+            assert_validate_call(&calls[0], ".cloudflared-validate-");
+            assert_system_copy_call(&calls[1], sys_cfg);
+            assert_dns_route_call(&calls[2], tunnel_id, domain);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            assert_restart_call(&calls[3]);
+        }
+
+        fn assert_expose_calls_before_restart(
+            &self,
+            sys_cfg: &Path,
+            tunnel_id: &str,
+            domain: &str,
+        ) {
+            let calls = self.calls();
+            assert_eq!(
+                calls.len(),
+                3,
+                "unexpected expose call sequence before restart: {:?}",
+                calls
+            );
+            assert_validate_call(&calls[0], ".cloudflared-validate-");
+            assert_system_copy_call(&calls[1], sys_cfg);
+            assert_dns_route_call(&calls[2], tunnel_id, domain);
+        }
+
+        fn assert_unexpose_calls(&self, sys_cfg: &Path) {
+            let calls = self.calls();
+            let expected_len = if cfg!(any(target_os = "macos", target_os = "linux")) {
+                3
+            } else {
+                2
+            };
+            assert_eq!(
+                calls.len(),
+                expected_len,
+                "unexpected unexpose call sequence: {:?}",
+                calls
+            );
+            assert_validate_call(&calls[0], ".cloudflared-unexpose-");
+            assert_system_copy_call(&calls[1], sys_cfg);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            assert_restart_call(&calls[2]);
+        }
+    }
+
+    fn assert_validate_call(call: &(String, Vec<String>), expected_prefix: &str) {
+        assert_eq!(call.0, "cloudflared");
+        assert_eq!(call.1.len(), 5, "unexpected validate argv: {:?}", call.1);
+        assert_eq!(call.1[0], "tunnel");
+        assert_eq!(call.1[1], "--config");
+        let file_name = Path::new(&call.1[2])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        assert!(
+            file_name.starts_with(expected_prefix) && file_name.ends_with(".yml"),
+            "unexpected validation temp config path: {}",
+            call.1[2]
+        );
+        assert_eq!(call.1[3], "ingress");
+        assert_eq!(call.1[4], "validate");
+    }
+
+    fn assert_system_copy_call(call: &(String, Vec<String>), sys_cfg: &Path) {
+        assert_eq!(call.0, "replace_system_config");
+        assert_eq!(call.1, vec![sys_cfg.to_string_lossy().to_string()]);
+    }
+
+    fn assert_dns_route_call(call: &(String, Vec<String>), tunnel_id: &str, domain: &str) {
+        assert_eq!(call.0, "cloudflared");
+        assert_eq!(
+            call.1,
+            vec![
+                "tunnel".to_string(),
+                "route".to_string(),
+                "dns".to_string(),
+                tunnel_id.to_string(),
+                domain.to_string(),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn expected_restart_command() -> (&'static str, &'static [&'static str]) {
+        (
+            "sudo",
+            &[
+                "launchctl",
+                "kickstart",
+                "-k",
+                "system/com.cloudflare.cloudflared",
+            ],
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn expected_restart_command() -> (&'static str, &'static [&'static str]) {
+        ("sudo", &["systemctl", "restart", "cloudflared"])
+    }
+
+    #[cfg(target_os = "macos")]
+    const EXPECTED_RESTART_SPAWN_ERR_PREFIX: &str =
+        "Failed to execute 'sudo launchctl' to restart cloudflared:";
+
+    #[cfg(target_os = "linux")]
+    const EXPECTED_RESTART_SPAWN_ERR_PREFIX: &str =
+        "Failed to execute 'sudo systemctl' to restart cloudflared:";
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn assert_restart_call(call: &(String, Vec<String>)) {
+        let (expected_program, expected_args) = expected_restart_command();
+        let expected_argv: Vec<String> = expected_args.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(call.0, expected_program);
+        assert_eq!(call.1, expected_argv);
     }
 
     #[cfg(unix)]
@@ -1674,6 +1802,7 @@ mod tests {
                 tunnel: existing_tunnel.map(|s| s.to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -1745,6 +1874,10 @@ mod tests {
         assert!(err.contains("Partial changes already applied"));
         assert!(err.contains("recorded tunnel metadata"));
         assert!(err.contains("updated local tunnel config"));
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert_validate_call(&calls[0], ".cloudflared-validate-");
+        assert_system_copy_call(&calls[1], &sys_cfg);
         // Partial local route must remain tracked so delete cannot recycle the port
         assert_eq!(
             registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
@@ -1953,6 +2086,7 @@ mod tests {
         assert!(err.contains("recorded tunnel metadata"));
         assert!(err.contains("updated local tunnel config"));
         assert!(err.contains("copied tunnel config to system path"));
+        runner.assert_expose_calls_before_restart(&sys_cfg, "test-tunnel-id", "demo.example.com");
         // Partial route must remain tracked so delete cannot recycle the port
         assert_eq!(
             registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
@@ -1993,6 +2127,13 @@ mod tests {
         assert!(err.contains("updated local tunnel config"));
         assert!(err.contains("copied tunnel config to system path"));
         assert!(err.contains("routed DNS"));
+        runner.assert_expose_calls(&sys_cfg, "test-tunnel-id", "demo.example.com");
+        assert!(fs::read_to_string(&local_cfg)
+            .unwrap()
+            .contains("demo.example.com"));
+        assert!(fs::read_to_string(&sys_cfg)
+            .unwrap()
+            .contains("demo.example.com"));
         // Partial live route stays tracked so delete cannot recycle the port
         assert_eq!(
             registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
@@ -2015,12 +2156,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retry_res.url, "https://demo.example.com");
+        retry_runner.assert_expose_calls(&sys_cfg, "test-tunnel-id", "demo.example.com");
 
         // Unexpose cleans up and allows delete afterward
         let unexpose_runner = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok]);
         tm.unexpose_with("demo-app", None, &local_cfg, &sys_cfg, &unexpose_runner)
             .unwrap();
+        unexpose_runner.assert_unexpose_calls(&sys_cfg);
         assert!(registry.delete_app("demo-app").unwrap().is_some());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_expose_fails_closed_on_restart_spawn_error_and_reports_partial_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (registry, local_cfg, sys_cfg) = setup_fixture(&tmp, "demo-app", 4123, None);
+
+        let runner = MockRunner::new(vec![
+            MockStep::Ok,                         // validate
+            MockStep::Ok,                         // copy
+            MockStep::Ok,                         // dns
+            MockStep::SpawnErr("sudo not found"), // restart spawn error
+        ]);
+        let tm = TunnelManager::new(&registry);
+        let err = tm
+            .expose_with(
+                "demo-app",
+                "demo.example.com",
+                false,
+                &local_cfg,
+                &sys_cfg,
+                &runner,
+            )
+            .unwrap_err();
+
+        runner.assert_expose_calls(&sys_cfg, "test-tunnel-id", "demo.example.com");
+        assert!(err.contains(EXPECTED_RESTART_SPAWN_ERR_PREFIX));
+        assert!(err.contains("sudo not found"));
+        assert!(err.contains("Partial changes already applied"));
+        assert!(err.contains("recorded tunnel metadata"));
+        assert!(err.contains("updated local tunnel config"));
+        assert!(err.contains("copied tunnel config to system path"));
+        assert!(err.contains("routed DNS"));
+        assert!(fs::read_to_string(&local_cfg)
+            .unwrap()
+            .contains("demo.example.com"));
+        assert!(fs::read_to_string(&sys_cfg)
+            .unwrap()
+            .contains("demo.example.com"));
+        assert_eq!(
+            registry.find_by_name("demo-app").unwrap().tunnel.as_deref(),
+            Some("demo.example.com")
+        );
+        let del_err = registry.delete_app("demo-app").unwrap_err();
+        assert!(del_err.contains("associated with tunnel"));
     }
 
     #[cfg(unix)]
@@ -2088,7 +2277,8 @@ mod tests {
         let yaml_after = fs::read_to_string(&local_cfg).unwrap();
         assert!(yaml_after.contains("demo.example.com"));
         assert!(yaml_after.contains("http://localhost:4123"));
-        assert!(runner.calls().len() >= 3);
+        assert_eq!(fs::read_to_string(&sys_cfg).unwrap(), yaml_after);
+        runner.assert_expose_calls(&sys_cfg, "test-tunnel-id", "demo.example.com");
 
         // Unexpose
         let unexpose_runner = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok]);
@@ -2099,6 +2289,8 @@ mod tests {
         assert!(registry.find_by_name("demo-app").unwrap().tunnel.is_none());
         let yaml_cleaned = fs::read_to_string(&local_cfg).unwrap();
         assert!(!yaml_cleaned.contains("demo.example.com"));
+        assert_eq!(fs::read_to_string(&sys_cfg).unwrap(), yaml_cleaned);
+        unexpose_runner.assert_unexpose_calls(&sys_cfg);
     }
 
     #[test]
@@ -2182,6 +2374,7 @@ mod tests {
                 tunnel: Some("app4040.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -2191,6 +2384,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -2200,6 +2394,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -2259,6 +2454,7 @@ mod tests {
                 tunnel: Some("a.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -2268,6 +2464,7 @@ mod tests {
                 tunnel: Some("b.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -2338,6 +2535,7 @@ mod tests {
                 tunnel: Some("a.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -2347,6 +2545,7 @@ mod tests {
                 tunnel: Some("b.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -2445,6 +2644,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -2454,6 +2654,7 @@ mod tests {
                 tunnel: Some("b.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -2527,8 +2728,18 @@ mod tests {
             .unexpose_with("demo-4040", None, &local_cfg, &sys_cfg, &runner)
             .unwrap_err();
 
+        runner.assert_unexpose_calls(&sys_cfg);
         assert!(err.contains("Restarting cloudflared daemon"));
+        assert!(err.contains("daemon restart err"));
         assert!(err.contains("Partial changes already applied"));
+        assert!(err.contains("updated local tunnel config"));
+        assert!(err.contains("copied tunnel config to system path"));
+        assert!(!fs::read_to_string(&local_cfg)
+            .unwrap()
+            .contains("demo4040.example.com"));
+        assert!(!fs::read_to_string(&sys_cfg)
+            .unwrap()
+            .contains("demo4040.example.com"));
         assert_eq!(
             registry
                 .find_by_name("demo-4040")
@@ -2538,6 +2749,57 @@ mod tests {
             Some("demo4040.example.com")
         );
         assert!(registry.delete_app("demo-4040").is_err());
+
+        // Retrying unexpose succeeds, re-invokes the platform restart command, and clears metadata
+        let retry_runner = MockRunner::new(vec![MockStep::Ok, MockStep::Ok, MockStep::Ok]);
+        let retry_res = tm
+            .unexpose_with("demo-4040", None, &local_cfg, &sys_cfg, &retry_runner)
+            .unwrap();
+        assert_eq!(retry_res.rules_removed, 0);
+        retry_runner.assert_unexpose_calls(&sys_cfg);
+        assert!(registry.find_by_name("demo-4040").unwrap().tunnel.is_none());
+        assert!(registry.delete_app("demo-4040").unwrap().is_some());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_unexpose_fails_closed_on_restart_spawn_error_and_preserves_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (registry, local_cfg, sys_cfg) =
+            setup_fixture(&tmp, "demo-4040", 4040, Some("demo4040.example.com"));
+
+        let runner = MockRunner::new(vec![
+            MockStep::Ok,                         // validate
+            MockStep::Ok,                         // copy
+            MockStep::SpawnErr("sudo not found"), // restart spawn error
+        ]);
+        let tm = TunnelManager::new(&registry);
+        let err = tm
+            .unexpose_with("demo-4040", None, &local_cfg, &sys_cfg, &runner)
+            .unwrap_err();
+
+        runner.assert_unexpose_calls(&sys_cfg);
+        assert!(err.contains(EXPECTED_RESTART_SPAWN_ERR_PREFIX));
+        assert!(err.contains("sudo not found"));
+        assert!(err.contains("Partial changes already applied"));
+        assert!(err.contains("updated local tunnel config"));
+        assert!(err.contains("copied tunnel config to system path"));
+        assert!(!fs::read_to_string(&local_cfg)
+            .unwrap()
+            .contains("demo4040.example.com"));
+        assert!(!fs::read_to_string(&sys_cfg)
+            .unwrap()
+            .contains("demo4040.example.com"));
+        assert_eq!(
+            registry
+                .find_by_name("demo-4040")
+                .unwrap()
+                .tunnel
+                .as_deref(),
+            Some("demo4040.example.com")
+        );
+        let del_err = registry.delete_app("demo-4040").unwrap_err();
+        assert!(del_err.contains("associated with tunnel"));
     }
 
     struct SerialTrackingRunner {
@@ -2657,6 +2919,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -2666,6 +2929,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -2785,6 +3049,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -2794,6 +3059,7 @@ mod tests {
                 tunnel: Some("b.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -3000,6 +3266,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -3156,6 +3423,7 @@ mod tests {
                 tunnel: Some("a.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -3165,6 +3433,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();
@@ -3403,6 +3672,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps_a.apps.insert(
@@ -3412,6 +3682,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         reg_a.save_canonical_apps(&apps_a).unwrap();
@@ -3425,6 +3696,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         reg_b.save_canonical_apps(&apps_b).unwrap();
@@ -3729,6 +4001,7 @@ mod tests {
                 tunnel: None,
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         apps.apps.insert(
@@ -3738,6 +4011,7 @@ mod tests {
                 tunnel: Some("exposed.example.com".to_string()),
                 repo: None,
                 description: None,
+                worktree: None,
             },
         );
         registry.save_canonical_apps(&apps).unwrap();

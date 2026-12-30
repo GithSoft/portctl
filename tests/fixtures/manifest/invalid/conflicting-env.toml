@@ -1,0 +1,7 @@
+project = "demo"
+
+[services.api]
+command = ["node", "server.js"]
+
+[services.api.env]
+port = "4001"

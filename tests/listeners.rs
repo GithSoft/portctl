@@ -595,6 +595,7 @@ fn test_killer_resolves_registered_app_name_with_fixture_registry() {
             tunnel: None,
             repo: None,
             description: None,
+            worktree: None,
         },
     );
     registry.save_canonical_apps(&apps).unwrap();
@@ -862,6 +863,7 @@ fn test_doctor_rogue_scan_covers_full_allocation_range_with_fixtures() {
             tunnel: None,
             repo: None,
             description: None,
+            worktree: None,
         },
     );
     registry.save_canonical_apps(&apps).unwrap();
@@ -957,6 +959,7 @@ fn test_doctor_port_hijack_inspects_all_listeners_and_deduplicates_dual_stack() 
             tunnel: None,
             repo: None,
             description: None,
+            worktree: None,
         },
     );
     registry.save_canonical_apps(&apps).unwrap();

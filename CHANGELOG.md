@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.4.0] - 2026-12-31
+
+### Added
+
+- Isolate linked Git worktrees automatically using Git metadata (`<name>@wt-<id>`
+  keys and deterministic port namespaces) with `--shared`, `--worktree-offset`,
+  `--range`, `portctl worktree info`, and conservative `portctl worktree cleanup`
+  (preview by default; `--apply` removes only verified stale entries and never
+  stops processes).
+- Manage multiple local services from an explicit `portctl.toml` manifest with
+  `portctl project assign`, `start`, `stop`, `restart`, `status`, `ports`, and
+  `logs`, including upfront manifest validation, atomic group port allocation
+  with rollback on launch failure, OS process identity verification on stop,
+  and protected bounded local logs.
+- Recorded the MCP evaluation decision in `docs/mcp-decision.md` (keep the CLI
+  with structured `--json` output as the agent interface and defer a separate
+  MCP adapter).
+
+### Changed
+
+- Expanded Cloudflare Tunnel test coverage for command order, restart failures,
+  and simulated macOS `launchd` and Linux `systemd` service manager commands.
+- Kept primary Git checkouts, non-Git directories, and existing single-service
+  commands backward compatible.
+
 ## [2.2.0] - 2026-12-30
 
 ### Added

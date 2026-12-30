@@ -87,6 +87,7 @@ fn test_cli_env_export() {
     // Assign port first
     let mut assign_cmd = Command::cargo_bin("portctl").unwrap();
     assign_cmd
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["assign", "cli-env-test", "-f", "4888"])
@@ -273,6 +274,7 @@ fn test_cli_rename_and_delete() {
     // Assign
     let mut assign_cmd = Command::cargo_bin("portctl").unwrap();
     assign_cmd
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["assign", "legacy-svc", "-f", "4123"])
@@ -282,6 +284,7 @@ fn test_cli_rename_and_delete() {
     // Rename legacy-svc -> modern-svc
     let mut rename_cmd = Command::cargo_bin("portctl").unwrap();
     rename_cmd
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["rename", "legacy-svc", "modern-svc"])
@@ -294,6 +297,7 @@ fn test_cli_rename_and_delete() {
     // Verify get modern-svc works
     let mut get_cmd = Command::cargo_bin("portctl").unwrap();
     get_cmd
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["get", "modern-svc"])
@@ -304,6 +308,7 @@ fn test_cli_rename_and_delete() {
     // Delete modern-svc
     let mut del_cmd = Command::cargo_bin("portctl").unwrap();
     del_cmd
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["delete", "modern-svc"])
@@ -320,6 +325,7 @@ fn test_cli_assign_and_get_json_clean_stdout() {
 
     let assign_out = Command::cargo_bin("portctl")
         .unwrap()
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["assign", "my-json-svc", "-f", "4678", "--json"])
@@ -335,6 +341,7 @@ fn test_cli_assign_and_get_json_clean_stdout() {
 
     let get_out = Command::cargo_bin("portctl")
         .unwrap()
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["get", "my-json-svc", "--json"])
@@ -348,6 +355,7 @@ fn test_cli_assign_and_get_json_clean_stdout() {
 
     let missing_out = Command::cargo_bin("portctl")
         .unwrap()
+        .current_dir(tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
         .args(["get", "missing-json-svc", "--json"])
@@ -560,6 +568,7 @@ fn test_cli_expose_fails_closed_on_validation_error() {
 
     Command::cargo_bin("portctl")
         .unwrap()
+        .current_dir(tmp.path())
         .env("HOME", tmp.path())
         .env("PORTCTL_CONFIG_DIR", &config_dir)
         .env("PORTCTL_REGISTRY_DIR", &registry_dir)
@@ -569,6 +578,7 @@ fn test_cli_expose_fails_closed_on_validation_error() {
 
     Command::cargo_bin("portctl")
         .unwrap()
+        .current_dir(tmp.path())
         .env("HOME", tmp.path())
         .env("PATH", &fake_bin)
         .env("PORTCTL_CONFIG_DIR", &config_dir)

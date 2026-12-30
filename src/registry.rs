@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::constants::{get_portctl_config_dir, get_registry_dir};
+use crate::worktree::WorktreeMetadata;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixedServiceItem {
@@ -38,6 +39,8 @@ pub struct CanonicalAppItem {
     pub repo: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -76,6 +79,8 @@ pub struct MergedPortItem {
     pub tunnel: Option<String>,
     pub repo: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +187,7 @@ fn build_canonical_from_legacy(
                     Some(p.github.clone())
                 },
                 description: None,
+                worktree: None,
             },
         );
     }
@@ -674,6 +680,7 @@ impl PortRegistry {
                 tunnel: app.tunnel.clone(),
                 repo: app.repo.clone().unwrap_or_else(|| "Local Only".to_string()),
                 description: app.description.clone().unwrap_or_default(),
+                worktree: app.worktree.clone(),
             });
         }
 
@@ -691,6 +698,7 @@ impl PortRegistry {
                     tunnel: svc.tunnel.clone(),
                     repo: "Local Only".to_string(),
                     description: svc.description.clone().unwrap_or_default(),
+                    worktree: None,
                 });
             }
         }
@@ -713,6 +721,7 @@ impl PortRegistry {
                                 .clone()
                                 .unwrap_or_else(|| "Local Only".to_string()),
                             description: alloc.description.clone().unwrap_or_default(),
+                            worktree: None,
                         });
                     }
                 }
@@ -856,6 +865,7 @@ impl PortRegistry {
                     tunnel: app.tunnel,
                     repo: app.repo.unwrap_or_default(),
                     description: app.description.unwrap_or_default(),
+                    worktree: app.worktree,
                 });
             }
 
@@ -874,6 +884,7 @@ impl PortRegistry {
                                 tunnel: item.tunnel,
                                 repo: item.repo.unwrap_or_default(),
                                 description: item.description.unwrap_or_default(),
+                                worktree: None,
                             });
                         }
                     }
@@ -926,7 +937,23 @@ impl PortRegistry {
             }
 
             // 1. Try canonical apps
-            if let Some(app) = canonical.apps.remove(old_name) {
+            if let Some(mut app) = canonical.apps.remove(old_name) {
+                if let Some(ref mut wt) = app.worktree {
+                    if wt.is_linked {
+                        let old_matches = crate::worktree::split_worktree_key(old_name)
+                            .is_some_and(|(old_base, old_id)| {
+                                old_id == wt.id && old_base == wt.base_name
+                            });
+                        match (old_matches, crate::worktree::split_worktree_key(clean_new)) {
+                            (true, Some((new_base, new_id))) if new_id == wt.id => {
+                                wt.base_name = new_base.to_string();
+                            }
+                            _ => {
+                                app.worktree = None;
+                            }
+                        }
+                    }
+                }
                 canonical.apps.insert(clean_new.to_string(), app.clone());
                 self.write_canonical_apps_unlocked(&canonical)?;
                 let merged = Self::merge_state(&fixed, &canonical, &machines);
@@ -939,6 +966,7 @@ impl PortRegistry {
                     tunnel: app.tunnel,
                     repo: app.repo.unwrap_or_default(),
                     description: app.description.unwrap_or_default(),
+                    worktree: app.worktree,
                 });
             }
 
@@ -964,6 +992,7 @@ impl PortRegistry {
                             tunnel: item.tunnel,
                             repo: item.repo.unwrap_or_default(),
                             description: item.description.unwrap_or_default(),
+                            worktree: None,
                         });
                     }
                 }

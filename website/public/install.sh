@@ -84,7 +84,7 @@ main() {
         fi
 
         if [ -z "$TAG" ]; then
-            TAG="v2.2.0"
+            TAG="v2.4.0"
         fi
     fi
 
