@@ -21,7 +21,7 @@ if (-not $tag) {
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing
         $tag = $release.tag_name
     } catch {
-        $tag = "v2.1.0"
+        $tag = "v2.2.0"
     }
 }
 

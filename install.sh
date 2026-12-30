@@ -84,7 +84,7 @@ main() {
         fi
 
         if [ -z "$TAG" ]; then
-            TAG="v2.1.0"
+            TAG="v2.2.0"
         fi
     fi
 
@@ -141,6 +141,11 @@ main() {
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+
+    case "$PORTCTL_INSTALL_DIR" in
+        ""|/*) ;;
+        *) PORTCTL_INSTALL_DIR="${PWD%/}/$PORTCTL_INSTALL_DIR" ;;
+    esac
 
     cd "$TMP_DIR"
 
@@ -236,6 +241,10 @@ main() {
         fi
     fi
     install_cmd mkdir -p "$INSTALL_DIR"
+    if [ ! -d "$INSTALL_DIR" ] || [ ! -x "$INSTALL_DIR" ]; then
+        log_error "Install directory is not searchable by the current user: $INSTALL_DIR"
+        exit 1
+    fi
     DEST="$INSTALL_DIR/portctl"
     if [ -e "$DEST" ] || [ -L "$DEST" ]; then
         if [ ! -f "$DEST" ]; then
