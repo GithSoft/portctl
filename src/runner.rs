@@ -3,8 +3,10 @@ use std::env;
 use std::process::{Command, ExitStatus, Stdio};
 
 use crate::allocator::PortAllocator;
-use crate::detector::detect_project_name;
 use crate::registry::PortRegistry;
+use crate::worktree::{
+    build_allocation_options, load_worktree_config, resolve_name, CliWorktreeOverrides,
+};
 
 pub fn exit_status_to_code(status: ExitStatus) -> i32 {
     if let Some(code) = status.code() {
@@ -27,17 +29,34 @@ pub fn execute_with_port(
     app_name_opt: Option<&str>,
     cmd_parts: &[String],
 ) -> Result<i32, String> {
+    execute_with_port_options(
+        registry,
+        app_name_opt,
+        cmd_parts,
+        CliWorktreeOverrides::default(),
+    )
+}
+
+pub fn execute_with_port_options(
+    registry: &PortRegistry,
+    app_name_opt: Option<&str>,
+    cmd_parts: &[String],
+    cli_overrides: CliWorktreeOverrides<'_>,
+) -> Result<i32, String> {
     if cmd_parts.is_empty() {
         return Err("No command provided to execute.".to_string());
     }
 
     let cwd = env::current_dir().unwrap_or_default();
-    let app_name = app_name_opt
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| detect_project_name(&cwd));
+    let wt_cfg = load_worktree_config(&registry.config_dir, cli_overrides)?;
+    let resolved = resolve_name(&cwd, app_name_opt, wt_cfg.shared);
+    let app_name = resolved.effective_name.clone();
+
+    let alloc_opts = build_allocation_options(&resolved, &wt_cfg)?;
 
     let allocator = PortAllocator::new(registry);
-    let alloc_res = allocator.allocate(&app_name, None, None, None, None, None)?;
+    let alloc_res =
+        allocator.allocate_with_options(&app_name, None, None, None, None, None, &alloc_opts)?;
     let port = alloc_res.port;
 
     eprintln!(

@@ -1,0 +1,9 @@
+project = "demo"
+
+[services.api]
+command = ["node", "server.js"]
+preferred_port = 4010
+
+[services.web]
+command = ["npm", "run", "dev"]
+preferred_port = 4010

@@ -949,6 +949,80 @@ pub fn probe_port_range(start_port: u16, end_port: u16) -> BTreeMap<u16, SocketP
     results
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PortLiveness {
+    Free,
+    InUse,
+    Unverifiable(String),
+}
+
 pub(crate) fn is_port_strictly_free(port: u16) -> bool {
     port != 0 && check_port_strict(port) == BindCheck::Free
+}
+
+/// Conservatively classify whether a port is strictly free, in use, or unverifiable.
+/// Unlike `probe_port`, permission-denied or unsupported-family states are never
+/// reported as `Free`, keeping stale-entry cleanup conservative.
+pub(crate) fn check_port_liveness(port: u16) -> PortLiveness {
+    if port == 0 {
+        return PortLiveness::Unverifiable("port 0 is invalid".to_string());
+    }
+
+    match check_port_strict(port) {
+        BindCheck::InUse => return PortLiveness::InUse,
+        BindCheck::PermissionDenied => {
+            return PortLiveness::Unverifiable("permission denied during bind probe".to_string());
+        }
+        BindCheck::Free => {}
+    }
+
+    let addrs = [
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([0, 0, 0, 0], port)),
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port)),
+    ];
+
+    let mut checked_any = false;
+    for addr in addrs {
+        match std::net::TcpListener::bind(addr) {
+            Ok(listener) => {
+                drop(listener);
+                checked_any = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                return PortLiveness::InUse;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+                ) =>
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            Err(err) if matches!(err.raw_os_error(), Some(10043 | 10046 | 10047)) => {
+                continue;
+            }
+            Err(err) => {
+                return PortLiveness::Unverifiable(format!("bind {} failed: {}", addr, err));
+            }
+        }
+    }
+
+    if checked_any {
+        PortLiveness::Free
+    } else {
+        PortLiveness::Unverifiable("no supported IPv4/IPv6 address family available".to_string())
+    }
 }

@@ -1,0 +1,24 @@
+project = "demo"
+
+# Declared out of alphabetical order intentionally to verify deterministic ordering.
+[services.web]
+command = ["npm", "run", "dev"]
+cwd = "web"
+preferred_port = 4001
+
+[services.web.env]
+PUBLIC_API_BASE = "http://127.0.0.1:4002"
+NODE_ENV = "development"
+
+[services.api]
+command = ["node", "server.js", "--watch"]
+cwd = "api"
+preferred_port = 4002
+port_env = "API_PORT"
+
+[services.api.env]
+PORT = "9999"
+LOG_LEVEL = "debug"
+
+[services.worker]
+command = ["python3", "worker.py"]

@@ -35,5 +35,7 @@ stays on your machine and needs no background service.
 - [Read a port from a script](/guides/ai-agent-mcp/) or wait for an HTTP response.
 - [Configure Cloudflare Tunnel](/guides/cloudflare-tunnel/) for optional public access.
 
-Two checkouts with the same project name share an assignment.
+Primary checkouts and non-Git directories keep their plain project name.
+Linked Git worktrees automatically get an isolated `<name>@wt-<id>` key and
+deterministic port namespace unless you pass `--shared`.
 See [how names are resolved](/reference/architecture/) and the [roadmap](/reference/roadmap/).

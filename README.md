@@ -45,17 +45,23 @@ If the application already reads `PORT`, use `portctl run -- npm start` directly
 | `portctl assign redis -f 6379 -s local` | Record a fixed service on this machine |
 | `portctl list --json` | Print the registry as JSON |
 | `portctl env -e` | Print a shell export for the current project |
+| `portctl worktree info` | Show detected Git worktree identity and port namespace |
+| `portctl worktree cleanup` | Preview stale linked-worktree entries (`--apply` to remove) |
+| `portctl project start` | Allocate ports and start services declared in `portctl.toml` |
+| `portctl project status --json` | Inspect service ports, PIDs, and running state |
+| `portctl project stop` | Stop managed project services cleanly |
 | `portctl doctor` | Check the registry and local configuration |
 
-v2.2.0 includes `wait`, `rename` and `delete`.
-Run `portctl --help` to check your installed version's commands.
+Run `portctl --help` to see the commands in your installed version.
 
 ## How assignment works
 
 - Automatic allocation searches ports 4000–4999. The default registry lives
   in `~/.config/portctl/registry/`. An assignment does not reserve a socket.
-- Names come from package metadata, Git origin or the directory name.
-  Two checkouts with the same detected name share a port.
+- Linked Git worktrees get separate ports. Switching branches keeps the
+  assignment. Pass `--shared` to use the primary checkout's mapping.
+- Optional `portctl.toml` manifests declare multi-service projects managed with
+  `portctl project`; single-service commands remain unchanged.
 - Listener details and process termination depend on `lsof`.
   Inspect the current owner before using `kill`.
 

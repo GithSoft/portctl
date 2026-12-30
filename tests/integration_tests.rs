@@ -48,6 +48,7 @@ fn test_registry_canonical_roundtrip() {
             tunnel: Some("test.example.com".to_string()),
             repo: Some("https://github.com/example/test".to_string()),
             description: Some("Test App".to_string()),
+            worktree: None,
         },
     );
 
@@ -117,6 +118,7 @@ fn test_registry_file_locking_concurrency() {
                         tunnel: None,
                         repo: None,
                         description: None,
+                        worktree: None,
                     },
                 );
                 Ok(())
@@ -138,6 +140,7 @@ fn test_registry_file_locking_concurrency() {
                         tunnel: None,
                         repo: None,
                         description: None,
+                        worktree: None,
                     },
                 );
                 Ok(())
@@ -294,6 +297,7 @@ fn test_rename_and_delete_app() {
             tunnel: Some("words.example.com".to_string()),
             repo: Some("https://github.com/example/words".to_string()),
             description: Some("Word app".to_string()),
+            worktree: None,
         },
     );
     registry.save_canonical_apps(&apps).unwrap();
@@ -778,6 +782,7 @@ fn test_update_canonical_apps_closure_error_aborts_without_mutating() {
                     tunnel: None,
                     repo: Some("Local Only".to_string()),
                     description: None,
+                    worktree: None,
                 },
             );
             Ok(())
@@ -793,6 +798,7 @@ fn test_update_canonical_apps_closure_error_aborts_without_mutating() {
                     tunnel: None,
                     repo: None,
                     description: None,
+                    worktree: None,
                 },
             );
             Err("intentional abort".to_string())
@@ -940,6 +946,7 @@ fn test_reject_corrupt_and_unreadable_registry_files_before_writes() {
                     tunnel: None,
                     repo: None,
                     description: None,
+                    worktree: None,
                 },
             );
             registry.save_canonical_apps(&seed).unwrap();
@@ -1352,6 +1359,7 @@ fn test_cli_sole_legacy_ports_json_malformed_and_duplicate_fail_closed() {
                 tunnel: None,
                 repo: Some("Local Only".to_string()),
                 description: None,
+                worktree: None,
             },
         );
         reg.save_canonical_apps(&apps).unwrap();
@@ -1435,6 +1443,7 @@ fn test_delete_rejects_tunnel_associated_entries_until_unexposed() {
                 tunnel: Some("exposed.example.com".to_string()),
                 repo: Some("Local Only".to_string()),
                 description: None,
+                worktree: None,
             },
         );
         reg.save_canonical_apps(&apps).unwrap();
@@ -1595,6 +1604,7 @@ fn test_delete_rejects_tunnel_associated_entries_until_unexposed() {
                 tunnel: None,
                 repo: Some("Local Only".to_string()),
                 description: None,
+                worktree: None,
             },
         );
         reg.save_canonical_apps(&apps).unwrap();

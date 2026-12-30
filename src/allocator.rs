@@ -1,6 +1,7 @@
 use crate::constants::{get_sensitive_ports, DEFAULT_PORT_RANGE};
 use crate::detector::{get_git_remote_url, get_machine_node_id};
 use crate::registry::{CanonicalAppItem, FixedServiceItem, MergedPortItem, PortRegistry};
+use crate::worktree::WorktreeMetadata;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 
@@ -9,6 +10,19 @@ pub struct AllocationResult {
     pub port: u16,
     pub is_new: bool,
     pub entry: MergedPortItem,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AllocationOptions {
+    /// Explicit range override (`--range` / `PORTCTL_PORT_RANGE`). Takes strict
+    /// precedence over derived worktree ranges (but below `--fixed`).
+    pub explicit_range: Option<(u16, u16)>,
+    /// Outer allocation range for dynamic linked-worktree allocations.
+    pub outer_range: Option<(u16, u16)>,
+    /// Preferred per-worktree slot searched first within `outer_range`.
+    pub preferred_range: Option<(u16, u16)>,
+    /// Optional linked-worktree metadata persisted with the registry entry.
+    pub worktree: Option<WorktreeMetadata>,
 }
 
 pub struct PortAllocator<'a> {
@@ -29,11 +43,48 @@ impl<'a> PortAllocator<'a> {
         desc: Option<&str>,
         repo: Option<&str>,
     ) -> Result<AllocationResult, String> {
+        self.allocate_with_options(
+            app_name,
+            fixed_port,
+            scope,
+            domain,
+            desc,
+            repo,
+            &AllocationOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_with_options(
+        &self,
+        app_name: &str,
+        fixed_port: Option<u16>,
+        scope: Option<&str>,
+        domain: Option<&str>,
+        desc: Option<&str>,
+        repo: Option<&str>,
+        options: &AllocationOptions,
+    ) -> Result<AllocationResult, String> {
         if app_name.trim().is_empty() {
             return Err("Application name cannot be empty".to_string());
         }
         if fixed_port == Some(0) {
             return Err("Port 0 is not a valid fixed port".to_string());
+        }
+        if let Some((s, e)) = options.explicit_range {
+            if s == 0 || s > e {
+                return Err(format!("Invalid port range {}-{}", s, e));
+            }
+        }
+        if let Some((s, e)) = options.outer_range {
+            if s == 0 || s > e {
+                return Err(format!("Invalid port range {}-{}", s, e));
+            }
+        }
+        if let Some((s, e)) = options.preferred_range {
+            if s == 0 || s > e {
+                return Err(format!("Invalid preferred port range {}-{}", s, e));
+            }
         }
 
         // Gather external metadata outside the registry write lock to keep lock hold time minimal.
@@ -102,6 +153,7 @@ impl<'a> PortAllocator<'a> {
                             tunnel: domain.map(|s| s.to_string()),
                             repo: Some(effective_repo),
                             description: desc.map(|s| s.to_string()),
+                            worktree: options.worktree.clone(),
                         },
                     );
                     self.registry.write_canonical_apps_unlocked(&canonical)?;
@@ -123,12 +175,18 @@ impl<'a> PortAllocator<'a> {
                 });
             }
 
-            // 4. Dynamic auto-allocation
-            let next_port = Self::find_next_available_from_merged(
-                &merged,
-                DEFAULT_PORT_RANGE.0,
-                DEFAULT_PORT_RANGE.1,
-            )?;
+            // 4. Dynamic auto-allocation (explicit range > derived worktree slot + fallback > default range)
+            let next_port = if let Some((start, end)) = options.explicit_range {
+                Self::find_next_available_from_merged(&merged, start, end)?
+            } else {
+                let outer = options.outer_range.unwrap_or(DEFAULT_PORT_RANGE);
+                Self::find_next_available_preferred_from_merged(
+                    &merged,
+                    outer.0,
+                    outer.1,
+                    options.preferred_range,
+                )?
+            };
 
             canonical.apps.insert(
                 app_name.to_string(),
@@ -137,6 +195,7 @@ impl<'a> PortAllocator<'a> {
                     tunnel: domain.map(|s| s.to_string()),
                     repo: Some(effective_repo),
                     description: dynamic_desc,
+                    worktree: options.worktree.clone(),
                 },
             );
             self.registry.write_canonical_apps_unlocked(&canonical)?;
@@ -161,6 +220,48 @@ impl<'a> PortAllocator<'a> {
     pub fn find_next_available(&self, start: u16, end: u16) -> Result<u16, String> {
         let all = self.registry.try_get_all_merged()?;
         Self::find_next_available_from_merged(&all, start, end)
+    }
+
+    fn find_next_available_preferred_from_merged(
+        all: &[MergedPortItem],
+        outer_start: u16,
+        outer_end: u16,
+        preferred: Option<(u16, u16)>,
+    ) -> Result<u16, String> {
+        let used_ports: HashSet<u16> = all.iter().map(|item| item.port).collect();
+        let sensitive = get_sensitive_ports();
+
+        if let Some((pref_start, pref_end)) = preferred {
+            let clamped_start = pref_start.max(outer_start);
+            let clamped_end = pref_end.min(outer_end);
+            if clamped_start <= clamped_end {
+                for p in clamped_start..=clamped_end {
+                    if !used_ports.contains(&p)
+                        && !sensitive.contains(&p)
+                        && is_port_available_for_assignment(p)
+                    {
+                        return Ok(p);
+                    }
+                }
+            }
+            for p in outer_start..=outer_end {
+                if p >= clamped_start && p <= clamped_end {
+                    continue;
+                }
+                if !used_ports.contains(&p)
+                    && !sensitive.contains(&p)
+                    && is_port_available_for_assignment(p)
+                {
+                    return Ok(p);
+                }
+            }
+            return Err(format!(
+                "No available port in range {}-{}",
+                outer_start, outer_end
+            ));
+        }
+
+        Self::find_next_available_from_merged(all, outer_start, outer_end)
     }
 
     fn find_next_available_from_merged(

@@ -1,0 +1,2 @@
+[services.api]
+command = ["node", "server.js"]

@@ -1,19 +1,26 @@
+mod project_cmd;
+
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Cell, Color, Row, Table};
+use project_cmd::{handle_project_command, ProjectCommands};
 use std::env;
 use std::fs;
 use std::process;
 
 use portctl::allocator::{AllocationResult, PortAllocator};
-use portctl::detector::{detect_project_name, get_machine_node_id};
+use portctl::detector::get_machine_node_id;
 use portctl::doctor::DoctorEngine;
 use portctl::killer::kill_target;
 use portctl::probe::{probe_port, wait_for_port, SocketProbe};
 use portctl::registry::PortRegistry;
-use portctl::runner::execute_with_port;
+use portctl::runner::execute_with_port_options;
 use portctl::tunnel::{is_valid_rfc1123_domain, ExpectedAllocation, ExposeResult, TunnelManager};
+use portctl::worktree::{
+    build_allocation_options, build_worktree_info, cleanup_worktrees, load_worktree_config,
+    resolve_name, resolve_shared_flag, CleanupAction, CleanupStatus, CliWorktreeOverrides,
+};
 
 #[derive(Parser)]
 #[command(name = "portctl", author, version, about, long_about = None)]
@@ -35,6 +42,10 @@ enum Commands {
     Get {
         /// App or service name
         app_name: Option<String>,
+
+        /// Opt out of linked-worktree isolation and resolve the shared key
+        #[arg(long)]
+        shared: bool,
 
         /// Output results in JSON format
         #[arg(long)]
@@ -62,6 +73,18 @@ enum Commands {
         #[arg(long)]
         desc: Option<String>,
 
+        /// Opt out of linked-worktree isolation and use the shared key/range
+        #[arg(long)]
+        shared: bool,
+
+        /// Offset applied to the default port range start for linked worktrees
+        #[arg(long)]
+        worktree_offset: Option<u16>,
+
+        /// Explicit port range override (START-END, e.g. 4500-4599)
+        #[arg(long)]
+        range: Option<String>,
+
         /// Output results in JSON format
         #[arg(long)]
         json: bool,
@@ -71,6 +94,10 @@ enum Commands {
     Check {
         /// Target port number or application name (defaults to current directory)
         target: Option<String>,
+
+        /// Opt out of linked-worktree isolation and resolve the shared key
+        #[arg(long)]
+        shared: bool,
 
         /// Output results in JSON format
         #[arg(long)]
@@ -86,6 +113,10 @@ enum Commands {
         #[arg(short, long)]
         domain: String,
 
+        /// Opt out of linked-worktree isolation and resolve the shared key
+        #[arg(long)]
+        shared: bool,
+
         /// Bypass security blacklist check for sensitive ports
         #[arg(long)]
         force: bool,
@@ -99,12 +130,20 @@ enum Commands {
         /// Optional domain name override to unbind
         #[arg(short, long)]
         domain: Option<String>,
+
+        /// Opt out of linked-worktree isolation and resolve the shared key
+        #[arg(long)]
+        shared: bool,
     },
 
     /// Gracefully terminate process occupying a port or assigned to an app
     Kill {
         /// Target port number or application name
         target: String,
+
+        /// Opt out of linked-worktree isolation and resolve the shared key
+        #[arg(long)]
+        shared: bool,
 
         /// Bypass security guardrail for sensitive ports or root processes
         #[arg(long)]
@@ -119,6 +158,10 @@ enum Commands {
         /// New application name
         new_name: String,
 
+        /// Opt out of linked-worktree isolation and resolve shared keys
+        #[arg(long)]
+        shared: bool,
+
         /// Output results in JSON format
         #[arg(long)]
         json: bool,
@@ -129,6 +172,10 @@ enum Commands {
     Delete {
         /// Application name to unregister
         app_name: String,
+
+        /// Opt out of linked-worktree isolation and resolve the shared key
+        #[arg(long)]
+        shared: bool,
 
         /// Output results in JSON format
         #[arg(long)]
@@ -167,6 +214,10 @@ enum Commands {
         #[arg(long, default_value = "/")]
         path: String,
 
+        /// Opt out of linked-worktree isolation and resolve the shared key
+        #[arg(long)]
+        shared: bool,
+
         /// Output results in JSON format
         #[arg(long)]
         json: bool,
@@ -188,17 +239,86 @@ enum Commands {
         /// Print shell export command (export PORT=xxxx)
         #[arg(short, long)]
         export: bool,
+
+        /// Opt out of linked-worktree isolation and use the shared key/range
+        #[arg(long)]
+        shared: bool,
+
+        /// Offset applied to the default port range start for linked worktrees
+        #[arg(long)]
+        worktree_offset: Option<u16>,
+
+        /// Explicit port range override (START-END, e.g. 4500-4599)
+        #[arg(long)]
+        range: Option<String>,
     },
 
     /// Execute any command with $PORT injected into environment
     Run {
+        /// Opt out of linked-worktree isolation and use the shared key/range
+        #[arg(long)]
+        shared: bool,
+
+        /// Offset applied to the default port range start for linked worktrees
+        #[arg(long)]
+        worktree_offset: Option<u16>,
+
+        /// Explicit port range override (START-END, e.g. 4500-4599)
+        #[arg(long)]
+        range: Option<String>,
+
         /// Command to execute (e.g. npm run dev, cargo run, python -m http.server)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
 
+    /// Inspect Git worktree identity or conservatively clean up stale entries
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeCommands,
+    },
+
+    /// Manage multiple local services declared in portctl.toml
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommands,
+    },
+
     /// Sync port registry with local disk and system state
     Sync,
+}
+
+#[derive(Subcommand)]
+enum WorktreeCommands {
+    /// Show detected Git worktree identity, effective key, and port namespace
+    Info {
+        /// Opt out of linked-worktree isolation and show the shared key/range
+        #[arg(long)]
+        shared: bool,
+
+        /// Offset applied to the default port range start for linked worktrees
+        #[arg(long)]
+        worktree_offset: Option<u16>,
+
+        /// Explicit port range override (START-END, e.g. 4500-4599)
+        #[arg(long)]
+        range: Option<String>,
+
+        /// Output results in JSON format
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview or apply conservative cleanup of stale linked-worktree entries
+    Cleanup {
+        /// Remove verified stale entries (default is read-only preview)
+        #[arg(long)]
+        apply: bool,
+
+        /// Output results in JSON format
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl Commands {
@@ -212,6 +332,12 @@ impl Commands {
             | Commands::Delete { json, .. }
             | Commands::Doctor { json, .. }
             | Commands::Wait { json, .. } => *json,
+            Commands::Worktree { action } => match action {
+                WorktreeCommands::Info { json, .. } | WorktreeCommands::Cleanup { json, .. } => {
+                    *json
+                }
+            },
+            Commands::Project { action } => action.wants_json(),
             Commands::Expose { .. }
             | Commands::Unexpose { .. }
             | Commands::Kill { .. }
@@ -313,9 +439,17 @@ fn main() {
             println!("{}\n", table);
         }
 
-        Commands::Get { app_name, json } => {
+        Commands::Get {
+            app_name,
+            shared,
+            json,
+        } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, json),
+            };
             let cwd = env::current_dir().unwrap_or_default();
-            let target_name = app_name.unwrap_or_else(|| detect_project_name(&cwd));
+            let target_name = resolve_name(&cwd, app_name.as_deref(), shared).effective_name;
 
             if let Some(entry) = registry.find_by_name(&target_name) {
                 if json {
@@ -353,10 +487,29 @@ fn main() {
             scope,
             domain,
             desc,
+            shared,
+            worktree_offset,
+            range,
             json,
         } => {
             let cwd = env::current_dir().unwrap_or_default();
-            let target_name = app_name.unwrap_or_else(|| detect_project_name(&cwd));
+            let wt_cfg = match load_worktree_config(
+                &registry.config_dir,
+                CliWorktreeOverrides {
+                    shared,
+                    worktree_offset,
+                    range: range.as_deref(),
+                },
+            ) {
+                Ok(cfg) => cfg,
+                Err(e) => print_error_and_exit(&e, json),
+            };
+            let resolved = resolve_name(&cwd, app_name.as_deref(), wt_cfg.shared);
+            let target_name = resolved.effective_name.clone();
+            let alloc_opts = match build_allocation_options(&resolved, &wt_cfg) {
+                Ok(opts) => opts,
+                Err(e) => print_error_and_exit(&e, json),
+            };
 
             if let Some(ref d) = domain {
                 if !is_valid_rfc1123_domain(d) {
@@ -383,13 +536,14 @@ fn main() {
             }
 
             let allocator = PortAllocator::new(&registry);
-            match allocator.allocate(
+            match allocator.allocate_with_options(
                 &target_name,
                 fixed,
                 Some(&scope),
                 None,
                 desc.as_deref(),
                 None,
+                &alloc_opts,
             ) {
                 Ok(result) => {
                     if let Some(ref d) = domain {
@@ -482,19 +636,19 @@ fn main() {
                             }
                         }
                     } else if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "status": "success",
-                                "name": result.entry.name,
-                                "port": result.port,
-                                "is_new": result.is_new,
-                                "scope": result.entry.scope,
-                                "tunnel": result.entry.tunnel,
-                                "description": result.entry.description
-                            }))
-                            .unwrap()
-                        );
+                        let mut payload = serde_json::json!({
+                            "status": "success",
+                            "name": result.entry.name,
+                            "port": result.port,
+                            "is_new": result.is_new,
+                            "scope": result.entry.scope,
+                            "tunnel": result.entry.tunnel,
+                            "description": result.entry.description
+                        });
+                        if let Some(ref wt) = result.entry.worktree {
+                            payload["worktree"] = serde_json::to_value(wt).unwrap();
+                        }
+                        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                     } else if result.is_new {
                         println!(
                             "✅ Successfully allocated for '{}': Port {}",
@@ -528,11 +682,19 @@ fn main() {
             }
         }
 
-        Commands::Check { target, json } => {
+        Commands::Check {
+            target,
+            shared,
+            json,
+        } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, json),
+            };
             let cwd = env::current_dir().unwrap_or_default();
             let (port, target_name) = match target {
                 None => {
-                    let name = detect_project_name(&cwd);
+                    let name = resolve_name(&cwd, None, shared).effective_name;
                     let p = registry.find_by_name(&name).map(|e| e.port);
                     (p, Some(name))
                 }
@@ -540,8 +702,9 @@ fn main() {
                     if let Ok(p) = t.parse::<u16>() {
                         (Some(p), None)
                     } else {
-                        let p = registry.find_by_name(&t).map(|e| e.port);
-                        (p, Some(t))
+                        let name = resolve_name(&cwd, Some(&t), shared).effective_name;
+                        let p = registry.find_by_name(&name).map(|e| e.port);
+                        (p, Some(name))
                     }
                 }
             };
@@ -621,8 +784,15 @@ fn main() {
         Commands::Expose {
             app_name,
             domain,
+            shared,
             force,
         } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, false),
+            };
+            let cwd = env::current_dir().unwrap_or_default();
+            let app_name = resolve_name(&cwd, Some(&app_name), shared).effective_name;
             println!(
                 "🚀 Exposing '{}' to {}...",
                 app_name.cyan(),
@@ -642,7 +812,17 @@ fn main() {
             }
         }
 
-        Commands::Unexpose { app_name, domain } => {
+        Commands::Unexpose {
+            app_name,
+            domain,
+            shared,
+        } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, false),
+            };
+            let cwd = env::current_dir().unwrap_or_default();
+            let app_name = resolve_name(&cwd, Some(&app_name), shared).effective_name;
             println!(
                 "🧹 Removing tunnel ingress rule for '{}'...",
                 app_name.cyan()
@@ -667,9 +847,23 @@ fn main() {
             }
         }
 
-        Commands::Kill { target, force } => {
-            println!("🔍 Investigating target '{}'...", target.cyan());
-            match kill_target(&registry, &target, force) {
+        Commands::Kill {
+            target,
+            shared,
+            force,
+        } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, false),
+            };
+            let cwd = env::current_dir().unwrap_or_default();
+            let resolved_target = if target.parse::<u16>().is_ok() {
+                target
+            } else {
+                resolve_name(&cwd, Some(&target), shared).effective_name
+            };
+            println!("🔍 Investigating target '{}'...", resolved_target.cyan());
+            match kill_target(&registry, &resolved_target, force) {
                 Ok(res) => {
                     if res.socket_released {
                         println!("✅ {}", res.message.bold().green());
@@ -689,101 +883,124 @@ fn main() {
         Commands::Rename {
             old_name,
             new_name,
+            shared,
             json,
-        } => match registry.rename_app(&old_name, &new_name) {
-            Ok(item) => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
+        } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, json),
+            };
+            let cwd = env::current_dir().unwrap_or_default();
+            let old_name = resolve_name(&cwd, Some(&old_name), shared).effective_name;
+            let new_name = resolve_name(&cwd, Some(&new_name), shared).effective_name;
+            match registry.rename_app(&old_name, &new_name) {
+                Ok(item) => {
+                    if json {
+                        let mut payload = serde_json::json!({
                             "status": "success",
                             "action": "rename",
                             "old_name": old_name,
                             "new_name": item.name,
                             "port": item.port,
                             "tunnel": item.tunnel
-                        })
-                    );
-                } else {
-                    println!(
-                        "{} Renamed '{}' -> '{}' (port {} preserved)",
-                        "✅".green(),
-                        old_name.cyan(),
-                        item.name.bold().green(),
-                        item.port.to_string().yellow()
-                    );
+                        });
+                        if let Some(ref wt) = item.worktree {
+                            payload["worktree"] = serde_json::to_value(wt).unwrap();
+                        }
+                        println!("{}", payload);
+                    } else {
+                        println!(
+                            "{} Renamed '{}' -> '{}' (port {} preserved)",
+                            "✅".green(),
+                            old_name.cyan(),
+                            item.name.bold().green(),
+                            item.port.to_string().yellow()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "error",
+                                "error": e
+                            })
+                        );
+                    } else {
+                        eprintln!("{} {}", "❌ Error:".bold().red(), e);
+                    }
+                    process::exit(1);
                 }
             }
-            Err(e) => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "error": e
-                        })
-                    );
-                } else {
-                    eprintln!("{} {}", "❌ Error:".bold().red(), e);
-                }
-                process::exit(1);
-            }
-        },
+        }
 
-        Commands::Delete { app_name, json } => match registry.delete_app(&app_name) {
-            Ok(Some(item)) => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "success",
-                            "action": "delete",
-                            "app_name": item.name,
-                            "released_port": item.port
-                        })
-                    );
-                } else {
-                    println!(
-                        "{} Removed application '{}' (released port {})",
-                        "✅".green(),
-                        item.name.cyan(),
-                        item.port.to_string().yellow()
-                    );
+        Commands::Delete {
+            app_name,
+            shared,
+            json,
+        } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, json),
+            };
+            let cwd = env::current_dir().unwrap_or_default();
+            let app_name = resolve_name(&cwd, Some(&app_name), shared).effective_name;
+            match registry.delete_app(&app_name) {
+                Ok(Some(item)) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "success",
+                                "action": "delete",
+                                "app_name": item.name,
+                                "released_port": item.port
+                            })
+                        );
+                    } else {
+                        println!(
+                            "{} Removed application '{}' (released port {})",
+                            "✅".green(),
+                            item.name.cyan(),
+                            item.port.to_string().yellow()
+                        );
+                    }
+                }
+                Ok(None) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "error",
+                                "error": format!("Application '{}' not found in registry", app_name)
+                            })
+                        );
+                    } else {
+                        eprintln!(
+                            "{} Application '{}' not found in registry",
+                            "❌".red(),
+                            app_name
+                        );
+                    }
+                    process::exit(1);
+                }
+                Err(e) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "error",
+                                "error": e
+                            })
+                        );
+                    } else {
+                        eprintln!("{} {}", "❌ Error:".bold().red(), e);
+                    }
+                    process::exit(1);
                 }
             }
-            Ok(None) => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "error": format!("Application '{}' not found in registry", app_name)
-                        })
-                    );
-                } else {
-                    eprintln!(
-                        "{} Application '{}' not found in registry",
-                        "❌".red(),
-                        app_name
-                    );
-                }
-                process::exit(1);
-            }
-            Err(e) => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "error": e
-                        })
-                    );
-                } else {
-                    eprintln!("{} {}", "❌ Error:".bold().red(), e);
-                }
-                process::exit(1);
-            }
-        },
+        }
 
         Commands::Doctor { fix, json } => {
             let engine = DoctorEngine::new(&registry);
@@ -865,32 +1082,44 @@ fn main() {
             timeout,
             interval,
             path,
+            shared,
             json,
         } => {
+            let shared = match resolve_shared_flag(shared) {
+                Ok(val) => val,
+                Err(e) => print_error_and_exit(&e, json),
+            };
+            let cwd = env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let (port, display_name) = match target {
                 Some(ref t) => {
                     if let Ok(p) = t.parse::<u16>() {
                         (p, format!("port {}", p))
-                    } else if let Some(entry) = registry.find_by_name(t) {
-                        (entry.port, format!("app '{}'", t))
                     } else {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "status": "error",
-                                    "error": format!("App '{}' not found in registry", t)
-                                })
-                            );
+                        let resolved_name = resolve_name(&cwd, Some(t), shared).effective_name;
+                        if let Some(entry) = registry.find_by_name(&resolved_name) {
+                            (entry.port, format!("app '{}'", resolved_name))
                         } else {
-                            eprintln!("{} App '{}' not found in registry", "❌".red(), t);
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "status": "error",
+                                        "error": format!("App '{}' not found in registry", resolved_name)
+                                    })
+                                );
+                            } else {
+                                eprintln!(
+                                    "{} App '{}' not found in registry",
+                                    "❌".red(),
+                                    resolved_name
+                                );
+                            }
+                            process::exit(1);
                         }
-                        process::exit(1);
                     }
                 }
                 None => {
-                    let cwd = env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                    let detected_name = detect_project_name(&cwd);
+                    let detected_name = resolve_name(&cwd, None, shared).effective_name;
                     if let Some(entry) = registry.find_by_name(&detected_name) {
                         (entry.port, format!("app '{}'", detected_name))
                     } else {
@@ -993,15 +1222,45 @@ fn main() {
             unreachable!("completion handled before registry initialization");
         }
 
-        Commands::Env { write, export } => {
+        Commands::Env {
+            write,
+            export,
+            shared,
+            worktree_offset,
+            range,
+        } => {
             let cwd = env::current_dir().unwrap_or_default();
-            let app_name = detect_project_name(&cwd);
+            let wt_cfg = match load_worktree_config(
+                &registry.config_dir,
+                CliWorktreeOverrides {
+                    shared,
+                    worktree_offset,
+                    range: range.as_deref(),
+                },
+            ) {
+                Ok(cfg) => cfg,
+                Err(e) => print_error_and_exit(&e, false),
+            };
+            let resolved = resolve_name(&cwd, None, wt_cfg.shared);
+            let app_name = resolved.effective_name.clone();
 
             let port = match registry.find_by_name(&app_name) {
                 Some(entry) => entry.port,
                 None => {
+                    let alloc_opts = match build_allocation_options(&resolved, &wt_cfg) {
+                        Ok(opts) => opts,
+                        Err(e) => print_error_and_exit(&e, false),
+                    };
                     let allocator = PortAllocator::new(&registry);
-                    match allocator.allocate(&app_name, None, None, None, None, None) {
+                    match allocator.allocate_with_options(
+                        &app_name,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &alloc_opts,
+                    ) {
                         Ok(res) => res.port,
                         Err(e) => {
                             eprintln!("Failed to allocate port: {}", e);
@@ -1067,13 +1326,164 @@ fn main() {
             println!("PORT={}", port);
         }
 
-        Commands::Run { command } => match execute_with_port(&registry, None, &command) {
+        Commands::Run {
+            shared,
+            worktree_offset,
+            range,
+            command,
+        } => match execute_with_port_options(
+            &registry,
+            None,
+            &command,
+            CliWorktreeOverrides {
+                shared,
+                worktree_offset,
+                range: range.as_deref(),
+            },
+        ) {
             Ok(code) => process::exit(code),
             Err(e) => {
                 eprintln!("{} {}", "❌ Error:".bold().red(), e);
                 process::exit(1);
             }
         },
+
+        Commands::Worktree { action } => match action {
+            WorktreeCommands::Info {
+                shared,
+                worktree_offset,
+                range,
+                json,
+            } => {
+                let cwd = env::current_dir().unwrap_or_default();
+                let info = match build_worktree_info(
+                    &cwd,
+                    &registry.config_dir,
+                    CliWorktreeOverrides {
+                        shared,
+                        worktree_offset,
+                        range: range.as_deref(),
+                    },
+                ) {
+                    Ok(info) => info,
+                    Err(e) => print_error_and_exit(&e, json),
+                };
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                    return;
+                }
+
+                println!("\n🌿 {}", "PORTCTL WORKTREE INFO".bold());
+                println!("  • Directory      : {}", info.cwd);
+                println!(
+                    "  • Checkout Kind  : {}",
+                    if info.is_linked {
+                        "linked Git worktree".cyan().to_string()
+                    } else if info.is_git {
+                        "primary Git worktree".to_string()
+                    } else {
+                        "non-Git directory".to_string()
+                    }
+                );
+                if let Some(ref root) = info.root {
+                    println!("  • Worktree Root  : {}", root);
+                }
+                if let Some(ref common_dir) = info.common_dir {
+                    println!("  • Git Common Dir : {}", common_dir);
+                }
+                if let Some(ref id) = info.worktree_id {
+                    println!("  • Worktree ID    : {}", id);
+                }
+                println!("  • Detected Name  : {}", info.detected_name);
+                println!("  • Effective Key  : {}", info.effective_key.cyan());
+                println!(
+                    "  • Shared Opt-out : {}",
+                    if info.shared { "yes" } else { "no" }
+                );
+                if let (Some(ns_s), Some(ns_e)) = (info.namespace_start, info.namespace_end) {
+                    println!(
+                        "  • Preferred Slot : {}-{} (within {}-{}, offset {}, slot size {})",
+                        ns_s,
+                        ns_e,
+                        info.outer_range_start,
+                        info.outer_range_end,
+                        info.worktree_offset,
+                        info.worktree_range_size
+                    );
+                } else {
+                    println!(
+                        "  • Port Range     : {}-{}",
+                        info.outer_range_start, info.outer_range_end
+                    );
+                }
+                println!();
+            }
+
+            WorktreeCommands::Cleanup { apply, json } => {
+                let report = match cleanup_worktrees(&registry, apply) {
+                    Ok(report) => report,
+                    Err(e) => print_error_and_exit(&e, json),
+                };
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    return;
+                }
+
+                let heading = if report.applied {
+                    "WORKTREE CLEANUP (APPLIED)"
+                } else {
+                    "WORKTREE CLEANUP (PREVIEW — NO CHANGES MADE)"
+                };
+                println!("\n🧹 {}", heading.bold());
+
+                if report.entries.is_empty() {
+                    println!("  No linked-worktree entries found in registry.\n");
+                    return;
+                }
+
+                for entry in &report.entries {
+                    let status_badge = match entry.status {
+                        CleanupStatus::Stale => "STALE".yellow().bold(),
+                        CleanupStatus::Active => "ACTIVE".green(),
+                        CleanupStatus::Live => "LIVE".red().bold(),
+                        CleanupStatus::Exposed => "EXPOSED".magenta().bold(),
+                        CleanupStatus::Unverifiable => "UNVERIFIABLE".cyan().bold(),
+                    };
+                    let action_text = match entry.action {
+                        CleanupAction::WouldRemove => "would remove",
+                        CleanupAction::Removed => "removed",
+                        CleanupAction::Keep => "keep",
+                    };
+                    println!(
+                        "  • [{}] {} (port {}) -> {}: {}",
+                        status_badge, entry.name, entry.port, action_text, entry.reason
+                    );
+                }
+
+                println!(
+                    "\nSummary: {} stale ({} would remove, {} removed), {} active, {} live, {} exposed, {} unverifiable.",
+                    report.summary.stale,
+                    report.summary.would_remove,
+                    report.summary.removed,
+                    report.summary.active,
+                    report.summary.live,
+                    report.summary.exposed,
+                    report.summary.unverifiable
+                );
+                if !report.applied && report.summary.would_remove > 0 {
+                    println!(
+                        "{}",
+                        "Run 'portctl worktree cleanup --apply' to remove verified stale entries. Processes are never stopped."
+                            .dimmed()
+                    );
+                }
+                println!();
+            }
+        },
+
+        Commands::Project { action } => handle_project_command(&registry, action),
 
         Commands::Sync => {
             if let Err(e) = registry.sync_ports_json() {
@@ -1085,12 +1495,28 @@ fn main() {
     }
 }
 
+fn print_error_and_exit(err: &str, json: bool) -> ! {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "error",
+                "error": err
+            }))
+            .unwrap()
+        );
+    } else {
+        eprintln!("{} {}", "❌ Error:".bold().red(), err);
+    }
+    process::exit(1);
+}
+
 fn build_assign_exposed_json(
     result: &AllocationResult,
     domain: &str,
     expose_res: &ExposeResult,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "status": "success",
         "name": result.entry.name,
         "port": expose_res.port,
@@ -1099,7 +1525,11 @@ fn build_assign_exposed_json(
         "tunnel": domain,
         "url": expose_res.url,
         "description": result.entry.description
-    })
+    });
+    if let Some(ref wt) = result.entry.worktree {
+        payload["worktree"] = serde_json::to_value(wt).unwrap();
+    }
+    payload
 }
 
 fn non_empty_or_unknown(val: &str) -> &str {
@@ -1221,6 +1651,7 @@ mod tests {
                 tunnel: None,
                 repo: "Local Only".to_string(),
                 description: "demo".to_string(),
+                worktree: None,
             },
         };
         let expose_res = ExposeResult {
