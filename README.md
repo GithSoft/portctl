@@ -6,12 +6,16 @@ Local use requires no background service.
 
 ## Install
 
-Download a binary from [GitHub Releases](https://github.com/GithSoft/portctl/releases/latest)
-and put it on your `PATH`, or build this checkout with Rust:
+With Node.js 22.15 or newer, install globally or run once with npx.
 
 ```sh
-cargo install --path . --locked
+npm install -g @githsoft/portctl
+npx @githsoft/portctl --version
 ```
+
+Keep the `@githsoft/` scope. The unscoped npm package belongs to another project.
+For a standalone binary, see [GitHub Releases](https://github.com/GithSoft/portctl/releases/latest)
+or run `cargo install --path . --locked` from this checkout.
 
 ## Try it
 

@@ -6,8 +6,9 @@ address. Scripts should be able to look up that address and wait for a response.
 
 ## 2.2 · Local port management
 
-The [v2.1.0 release](https://github.com/GithSoft/portctl/releases/tag/v2.1.0)
-predates `wait`, `rename` and `delete`. They are included in v2.2.0.
+[v2.2.0](https://github.com/GithSoft/portctl/releases/tag/v2.2.0) includes
+`wait`, `rename` and `delete`. The same binaries ship in
+[`@githsoft/portctl`](https://www.npmjs.com/package/@githsoft/portctl).
 Release checks cover the following behavior.
 
 - Start 20 concurrent assignments for distinct names in an empty registry.
@@ -19,21 +20,24 @@ Release checks cover the following behavior.
 
 ## 2.3 · Separate worktrees
 
-Give a linked Git worktree its own assignment while preserving the primary checkout's
+Give a [linked Git worktree](https://github.com/GithSoft/portctl/issues/28)
+its own assignment while preserving the primary checkout's
 existing port. Keep the assignment stable across branch switches in the same worktree.
 Preview stale entries before removing them. Never stop a process during cleanup.
 
 ## 2.4 · Multiple services per project
 
-Design an optional `portctl.toml` for service names, preferred ports and environment
+Design an optional [`portctl.toml`](https://github.com/GithSoft/portctl/issues/29)
+for service names, preferred ports and environment
 variable names. A checkout should be able to request a web port and an API port
 together. If either fails, preserve the previous group. Keep machine-specific state
 out of version control.
 
 ## Later · Integrations
 
-Test the Cloudflare workflow across supported service managers. Consider an MCP
-adapter if users need capabilities beyond shell commands and structured output.
+Test the Cloudflare workflow across supported service managers. Consider an
+[MCP adapter](https://github.com/GithSoft/portctl/issues/30) if users need
+capabilities beyond shell commands and structured output.
 A hosted dashboard, additional tunnel providers and an HTTPS proxy are outside
 the current plan.
 
