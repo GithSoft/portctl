@@ -35,5 +35,8 @@ jobs:
     - name: Run Tests
       run: cargo test --verbose
 
+    - name: Offline installer contract tests
+      run: sh tests/install_sh_test.sh
+
     - name: Build Release Binary
       run: cargo build --release --verbose
