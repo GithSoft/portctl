@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.4.1] - 2026-12-31
+
+### Fixed
+
+- Bound multi-service rollback waiting in `service_runtime` to a single shared
+  `stop_grace` deadline, apply `0o600` permissions via the open lockfile
+  descriptor (`File::set_permissions`), and guard process-group signaling
+  against signaling `portctl`'s own process group (`#33`, `#36`).
+- Set `SOCK_CLOEXEC` / `FD_CLOEXEC` on Unix raw bind probe sockets before
+  `bind()` and probe disjoint strict `0.0.0.0` and `[::]` (`IPV6_V6ONLY=1`)
+  sockets in `check_port_liveness`, eliminating spurious `EADDRINUSE`
+  self-collisions when concurrent subprocesses fork (`#36`).
+
+### Changed
+
+- Upgraded `sysinfo` from `0.30` to `0.40.5` along with `clap` (`4.6.10`),
+  `clap_complete` (`4.6.12`), `regex` (`1.13.2`), and website `js-yaml`
+  (`4.3.3`).
+
 ## [2.4.0] - 2026-12-31
 
 ### Added

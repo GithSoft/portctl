@@ -4,7 +4,7 @@ description: Look up local ports, run commands, check readiness and manage regis
 ---
 
 Use `portctl --help` to list commands and `portctl <command> --help` for flags.
-This page covers v2.4.0. Run `portctl --version` to check your installation.
+This page covers v2.4.x. Run `portctl --version` to check your installation.
 
 ## Assign and look up ports
 
